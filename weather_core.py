@@ -1,0 +1,1353 @@
+from datetime import datetime, timedelta
+import math
+import gpxpy
+import pandas as pd
+import numpy as np
+import folium
+from folium import plugins
+import requests
+from scipy.spatial import cKDTree
+from shapely.geometry import Point, LineString
+from shapely.strtree import STRtree
+
+from physics_engine import (
+    WinterPhysicsEngine,
+    prepare_icon2i_dataframe,
+    map_winter_to_core_alarm,
+)
+
+# --- COSTANTI DI DOMINIO ---
+ZONE_PRESSURES = {
+    "A": 2.30,
+    "B": 2.10,
+    "C": 1.85,
+    "D": 1.75,
+}
+REF_ROAD_PRESSURE_BAR = ZONE_PRESSURES["A"]
+
+PAVED_SURFACES = [
+    "asphalt", "paved", "concrete", "concrete:lanes", "concrete:plates",
+    "chipseal", "paving_stones", "sett", "metal", "wood", "cobblestone"
+]
+
+WATER_SEARCH_INTERVAL_KM = 20.0
+WATER_SEARCH_RADIUS_M = 500.0
+
+CURRENT_MODEL = "ICON-2I Primary (2.2km) + Fallback D2/Globale"
+MIN_ABSOLUTE_PRESSURE_BAR = 1.80
+WINTER_REGIME_THRESHOLD_C = 14.0
+
+
+class RaceEngineerAnalyzer:
+    def __init__(self, gpx_source):
+        if isinstance(gpx_source, bytes):
+            self.gpx = gpxpy.parse(gpx_source.decode("utf-8", errors="replace"))
+        elif hasattr(gpx_source, "getvalue"):
+            self.gpx = gpxpy.parse(gpx_source.getvalue().decode("utf-8", errors="replace"))
+        elif isinstance(gpx_source, str) and ("<gpx" in gpx_source or "<?xml" in gpx_source):
+            self.gpx = gpxpy.parse(gpx_source)
+        else:
+            with open(gpx_source, "r", encoding="utf-8", errors="replace") as f:
+                self.gpx = gpxpy.parse(f)
+
+        self.df = self._parse_gpx()
+        total_dist = self.df["dist_m"].sum() / 1000 if "dist_m" in self.df.columns else 0.0
+
+        self.terrain_summary = {
+            "total_km": total_dist,
+            "gravel_km": 0.0,
+            "pct_gravel": 0.0,
+            "elev_gain_m": self._compute_elev_gain(),
+            "zones": {"A": total_dist, "B": 0.0, "C": 0.0, "D": 0.0},
+            "cat_km": {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0},
+        }
+
+        self.smart_water_stops = []
+        self.other_pois = []
+        self.all_water_nodes = []
+        self.overpass_ok = False
+
+    def _compute_elev_gain(self):
+        if "ele_smooth" not in self.df.columns or len(self.df) < 2:
+            return 0
+        diffs = self.df["ele_smooth"].diff().fillna(0.0)
+        return int(round(diffs[diffs > 0].sum()))
+
+    def _parse_gpx(self):
+        points = []
+        for track in self.gpx.tracks:
+            for segment in track.segments:
+                for point in segment.points:
+                    points.append({
+                        "lat": point.latitude,
+                        "lon": point.longitude,
+                        "ele": point.elevation if point.elevation is not None else 0.0,
+                    })
+        df = pd.DataFrame(points)
+        if df.empty:
+            return df
+
+        def haversine_vectorized(lat1, lon1, lat2, lon2):
+            r = 6371000.0
+            phi1, phi2 = np.radians(lat1), np.radians(lat2)
+            dphi = np.radians(lat2 - lat1)
+            dlambda = np.radians(lon2 - lon1)
+            a = np.sin(dphi / 2) ** 2 + np.cos(phi1) * np.cos(phi2) * np.sin(dlambda / 2) ** 2
+            return 2 * r * np.arctan2(np.sqrt(a), np.sqrt(1 - a))
+
+        dists = haversine_vectorized(
+            df["lat"].values[:-1], df["lon"].values[:-1],
+            df["lat"].values[1:], df["lon"].values[1:]
+        )
+        df["dist_m"] = np.concatenate([[0.0], dists])
+        df["cum_dist_km"] = df["dist_m"].cumsum() / 1000.0
+
+        df["ele_smooth"] = df["ele"].rolling(window=5, center=True).mean().fillna(df["ele"])
+        df["gradient"] = np.where(df["dist_m"] > 0, (df["ele_smooth"].diff() / df["dist_m"]) * 100.0, 0.0)
+        df["gradient"] = pd.Series(df["gradient"]).fillna(0.0).replace([np.inf, -np.inf], 0.0)
+
+        df["is_gravel"] = False
+        df["gravel_grade"] = -1
+        return df
+
+    def _determine_grade(self, tags):
+        surface = tags.get("surface", "")
+        tracktype = tags.get("tracktype", "")
+        smoothness = tags.get("smoothness", "")
+        highway = tags.get("highway", "")
+        mtb_scale = tags.get("mtb:scale", "")
+
+        if mtb_scale in ["1", "2", "3", "4", "5", "6"]:
+            return 4
+        if smoothness in ["horrible", "very_horrible", "impassable"]:
+            return 4
+        if smoothness in ["bad", "very_bad"]:
+            return 3
+
+        if tracktype == "grade1":
+            return 0
+        if tracktype == "grade2":
+            return 1
+        if tracktype == "grade3":
+            return 2
+        if tracktype == "grade4":
+            return 3
+        if tracktype == "grade5":
+            return 4
+
+        if highway == "path" and surface in ["earth", "dirt", "ground", "unpaved", ""]:
+            return 3
+
+        if surface in ["rock", "stones", "sand", "mud"]:
+            return 4
+        if surface == "cobblestone":
+            return 3
+        if surface in ["gravel", "pebblestone", "dirt", "earth", "ground", "unpaved", "fine_gravel"]:
+            return 2
+        if surface in ["compacted"]:
+            return 1
+
+        if highway == "path":
+            return 3
+        if highway in ["track", "bridleway"]:
+            return 2
+        return 2
+
+    def analyze_data(self):
+        if self.df.empty:
+            return
+
+        chunk_dist_km = 4.0
+        bboxes = []
+        margin = 0.002
+        chunk_points = []
+        last_km = 0.0
+
+        for idx, row in self.df.iterrows():
+            chunk_points.append((row["lat"], row["lon"]))
+            if row["cum_dist_km"] - last_km >= chunk_dist_km or idx == len(self.df) - 1:
+                lats = [p[0] for p in chunk_points]
+                lons = [p[1] for p in chunk_points]
+                bboxes.append(f"({min(lats)-margin},{min(lons)-margin},{max(lats)+margin},{max(lons)+margin})")
+                last_km = row["cum_dist_km"]
+                chunk_points = []
+
+        query_elements = []
+        for bbox in bboxes:
+            query_elements.append(f'way["highway"]{bbox};')
+            query_elements.append(f'node["amenity"="drinking_water"]{bbox};')
+
+        query = f"""
+        [out:json][timeout:90];
+        (
+          {"".join(query_elements)}
+        );
+        (._;>;);
+        out body;
+        """
+
+        overpass_urls = [
+            "https://overpass-api.de/api/interpreter",
+            "https://overpass.private.coffee/api/interpreter",
+            "https://lz4.overpass-api.de/api/interpreter",
+            "https://overpass.kumi.systems/api/interpreter",
+        ]
+
+        headers = {
+            "User-Agent": "WeatherCoreBikeApp/1.0",
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+
+        data = None
+        for url in overpass_urls:
+            try:
+                response = requests.post(url, data={"data": query}, headers=headers, timeout=(10, 90))
+                if response.status_code == 200:
+                    data = response.json()
+                    self.overpass_ok = True
+                    break
+            except Exception:
+                continue
+
+        if not data:
+            return
+
+        node_coords_map = {}
+        for el in data.get("elements", []):
+            if el["type"] == "node":
+                node_coords_map[el["id"]] = (el["lat"], el["lon"])
+                tags = el.get("tags", {})
+                if tags.get("amenity") == "drinking_water":
+                    self.all_water_nodes.append([el["lat"], el["lon"]])
+
+        paved_lines = []
+        gravel_lines = []
+        gravel_grades = []
+
+        for el in data.get("elements", []):
+            if el["type"] == "way":
+                if "nodes" not in el or len(el["nodes"]) < 2:
+                    continue
+                path_coords = [node_coords_map[nid] for nid in el["nodes"] if nid in node_coords_map]
+                if len(path_coords) < 2:
+                    continue
+
+                line_geom = LineString(path_coords)
+                tags = el.get("tags", {})
+                surface = tags.get("surface", "unknown")
+                highway = tags.get("highway", "unknown")
+
+                is_explicitly_paved = surface in PAVED_SURFACES
+                is_major_road = highway in ["primary", "secondary", "tertiary", "residential", "service"]
+                is_explicitly_gravel = surface in [
+                    "gravel", "fine_gravel", "dirt", "earth", "ground",
+                    "unpaved", "compacted", "sand", "rock", "stones", "mud"
+                ]
+                is_offroad_way = highway in ["track", "path", "bridleway"]
+
+                if is_explicitly_paved:
+                    paved_lines.append(line_geom)
+                elif is_explicitly_gravel or is_offroad_way:
+                    gravel_lines.append(line_geom)
+                    gravel_grades.append(self._determine_grade(tags))
+                elif is_major_road:
+                    paved_lines.append(line_geom)
+
+        paved_tree = STRtree(paved_lines) if paved_lines else None
+        gravel_tree = STRtree(gravel_lines) if gravel_lines else None
+
+        results_is_gravel = []
+        results_gravel_grade = []
+
+        deg_to_m = 111000.0
+        max_dist_gravel = 30.0 / deg_to_m
+        max_dist_paved = 20.0 / deg_to_m
+        road_bias = 0.8
+
+        for _, row in self.df.iterrows():
+            p = Point(row["lat"], row["lon"])
+
+            d_paved = 9999.0
+            if paved_tree:
+                idx_p = paved_tree.nearest(p)
+                d_paved = paved_lines[idx_p].distance(p)
+
+            d_gravel = 9999.0
+            grade_val = -1
+            if gravel_tree:
+                idx_g = gravel_tree.nearest(p)
+                d_gravel = gravel_lines[idx_g].distance(p)
+                grade_val = gravel_grades[idx_g]
+
+            is_g = False
+            if d_paved > max_dist_paved and d_gravel > max_dist_gravel:
+                is_g = False
+            elif d_paved < max_dist_paved:
+                is_g = d_gravel < (d_paved * road_bias)
+            elif d_gravel < max_dist_gravel:
+                is_g = True
+
+            results_is_gravel.append(is_g)
+            results_gravel_grade.append(grade_val if is_g else -1)
+
+        self.df["is_gravel"] = results_is_gravel
+        self.df["gravel_grade"] = results_gravel_grade
+
+        erosione_mask = (self.df["is_gravel"]) & (self.df["gradient"].abs() >= 8.0)
+        self.df.loc[erosione_mask, "gravel_grade"] = np.maximum(self.df.loc[erosione_mask, "gravel_grade"], 3)
+
+        rolling_g = self.df["is_gravel"].astype(int).rolling(window=5, center=True).mean()
+        self.df["is_gravel"] = (rolling_g > 0.5).fillna(False)
+        self.df["gravel_grade"] = np.where(self.df["is_gravel"], self.df["gravel_grade"], -1)
+
+        total_dist = self.df["dist_m"].sum() / 1000.0
+        gravel_dist = self.df[self.df["is_gravel"]]["dist_m"].sum() / 1000.0
+        road_dist = total_dist - gravel_dist
+
+        cat_km = {}
+        for g in range(5):
+            cat_km[g] = self.df[(self.df["is_gravel"]) & (self.df["gravel_grade"] == g)]["dist_m"].sum() / 1000.0
+
+        km_zones = {
+            "A": road_dist,
+            "B": cat_km[0] + cat_km[1],
+            "C": cat_km[2] + cat_km[3],
+            "D": cat_km[4],
+        }
+
+        self.terrain_summary = {
+            "total_km": total_dist,
+            "gravel_km": gravel_dist,
+            "pct_gravel": (gravel_dist / total_dist) * 100.0 if total_dist > 0 else 0.0,
+            "elev_gain_m": self._compute_elev_gain(),
+            "zones": km_zones,
+            "cat_km": cat_km,
+        }
+
+        if self.all_water_nodes:
+            water_tree = cKDTree(np.array(self.all_water_nodes))
+            next_search_km = WATER_SEARCH_INTERVAL_KM
+            search_radius_deg = WATER_SEARCH_RADIUS_M / 111000.0
+            for _, row in self.df.iterrows():
+                current_km = row["cum_dist_km"]
+                if current_km < next_search_km:
+                    continue
+                idxs = water_tree.query_ball_point([row["lat"], row["lon"]], search_radius_deg)
+                if idxs:
+                    found_water = self.all_water_nodes[idxs[0]]
+                    self.smart_water_stops.append({
+                        "lat": found_water[0],
+                        "lon": found_water[1],
+                        "km_ref": round(current_km, 1),
+                    })
+                    next_search_km = current_km + WATER_SEARCH_INTERVAL_KM
+
+
+class RaceEngineerCalculator:
+    def __init__(self, terrain_summary, l_min=1.0, delta_p_max=0.08, gamma=3.0):
+        self.stats = terrain_summary
+        self.l_min = l_min
+        self.delta_p_max = delta_p_max
+        self.gamma = gamma
+        self.recommendation = {}
+
+    def calculate(self):
+        s = self.stats
+        z = s["zones"]
+        total_dist = s["total_km"]
+        if total_dist == 0:
+            return
+
+        active_zones = [zone for zone in ["D", "C", "B", "A"] if z.get(zone, 0.0) > 0]
+
+        if not active_zones:
+            worst_zone = "A"
+            km_worst = 0.0
+            p_worst = ZONE_PRESSURES["A"]
+            p_sup = ZONE_PRESSURES["A"]
+        else:
+            worst_zone = active_zones[0]
+            km_worst = z.get(worst_zone, 0.0)
+            p_worst = ZONE_PRESSURES[worst_zone]
+            p_sup = ZONE_PRESSURES[active_zones[1]] if len(active_zones) > 1 else p_worst
+
+        if km_worst >= self.l_min or worst_zone == "A":
+            p_base = p_worst
+        else:
+            p_base = p_sup - (p_sup - p_worst) * (km_worst / self.l_min)
+
+        km_smooth = z.get("A", 0.0) + z.get("B", 0.0)
+        r_smooth = km_smooth / total_dist
+        delta_p = self.delta_p_max * (r_smooth ** self.gamma)
+
+        p_front_final = max(1.75, p_base + delta_p)
+        p_rear_final = p_front_final + 0.12
+
+        delta_terrain_bar = round(p_front_final - REF_ROAD_PRESSURE_BAR, 2)
+        delta_terrain_pct = round((delta_terrain_bar / REF_ROAD_PRESSURE_BAR) * 100.0, 1)
+
+        self.recommendation = {
+            "front": round(p_front_final, 2),
+            "rear": round(p_rear_final, 2),
+            "delta_terrain_bar": delta_terrain_bar,
+            "delta_terrain_pct": delta_terrain_pct,
+            "r_smooth": round(r_smooth * 100, 1),
+            "worst_zone": worst_zone,
+            "zones": z,
+        }
+
+
+class WeatherCorePro:
+    def __init__(self, parent_analyzer, pressure_data):
+        self.parent = parent_analyzer
+        self.df = parent_analyzer.df.copy()
+        self.base_pressure = pressure_data
+        self.weather_checkpoints = []
+        self.avg_ride_temp = 15.0
+        self.ride_datetime = None
+        self.pump_temp_c = 20.0
+        self.avg_speed_kmh = 20.0
+        self.winter_engine = WinterPhysicsEngine()
+        self.current_step_km = 15.0
+        self.pump_elevation_m = float(self.df.iloc[0]["ele"]) if ("ele" in self.df.columns and len(self.df) > 0) else 0.0
+
+    def setup_parameters(self, date_str, time_str, pump_temp, avg_speed_kmh=20.0):
+        datetime_str = f"{date_str} {time_str}"
+        try:
+            self.ride_datetime = datetime.strptime(datetime_str, "%Y-%m-%d %H:%M")
+        except ValueError:
+            self.ride_datetime = datetime.strptime(f"{date_str} 09:00", "%Y-%m-%d %H:%M")
+
+        self.pump_temp_c = float(pump_temp)
+        self.avg_speed_kmh = float(avg_speed_kmh)
+
+    def _safe_get(self, val):
+        if val is None:
+            return 0.0
+        try:
+            if pd.isna(val):
+                return 0.0
+        except Exception:
+            pass
+        return float(val)
+
+    def _fetch_var_base(self, row, base_var, used_models=None):
+        priority_chain = [
+            ("_italia_meteo_arpae_icon_2i", "ICON-2I"),
+            ("_icon_d2", "ICON-D2"),
+            ("_best_match", "BestMatch"),
+            ("", "Base"),
+        ]
+        for suffix, label in priority_chain:
+            val = row.get(f"{base_var}{suffix}")
+            if pd.notna(val) and val is not None:
+                if used_models is not None:
+                    used_models.add(label)
+                return float(val)
+        return 0.0
+
+    def _fetch_strict_conv(self, row, base_var):
+        priority_chain = [
+            ("_italia_meteo_arpae_icon_2i", "ICON-2I"),
+            ("_icon_d2", "ICON-D2"),
+            ("_meteoswiss_icon_ch1", "ICON-CH1"),
+        ]
+        for suffix, label in priority_chain:
+            val = row.get(f"{base_var}{suffix}")
+            if pd.notna(val) and val is not None:
+                return float(val), label
+        return 0.0, "Assente"
+
+    def _get_atm_pressure_bar(self, altitude_m):
+        return 1.01325 * (1.0 - 2.25577e-5 * altitude_m) ** 5.25588
+
+    def _estimate_internal_tire_temp(self, temp_aria, solar_rad, soil_moisture):
+        eff_soil = soil_moisture if soil_moisture > 0 else 0.15
+        delta_hysteresis = 1.5 + (2.0 * eff_soil)
+        delta_solar = (solar_rad / 1000.0) * 3.5
+        return temp_aria + delta_hysteresis + delta_solar
+
+    def _get_lens_recommendation(self, is_day, uv, clouds):
+        if is_day == 0:
+            return "Cat 0 (Trasparente)", "🌙 NOTTE: Protezione fisica."
+        if uv >= 5:
+            return "Cat 3 (Scura)", "☀️ UV ALTO: Protezione forte."
+        if clouds > 80:
+            return "Cat 1 (Arancio/Gialla)", "☁️ FLAT LIGHT: Contrasto necessario."
+        elif clouds < 30:
+            if uv >= 2:
+                return "Cat 3 (Scura)", "🕶️ RIVERBERO: Luce diretta fastidiosa."
+            else:
+                return "Cat 2 (Viola/Rame)", "🔆 SOLE INVERNALE: Luce bassa/tagliente."
+        else:
+            return "Cat 2 (Viola/Marrone)", "⛅ VARIABILE: Lente all-round."
+
+    def _calculate_apparent_temp(self, temp, hum, wind_kmh, bike_speed_kmh):
+        effective_wind_kmh = max(bike_speed_kmh, wind_kmh)
+        ws_ms = effective_wind_kmh / 3.6
+        e = (hum / 100.0) * 6.105 * math.exp((17.27 * temp) / (237.7 + temp))
+        at = temp + 0.33 * e - 0.70 * ws_ms - 4.00
+        if temp > 36.0:
+            at = temp + 0.33 * e + (0.2 * ws_ms) - 4.00
+        return round(at, 1)
+
+    def _get_thermal_alarm(self, temp, apparent_temp, wind, solar_rad):
+        effective_wind = max(wind, self.avg_speed_kmh)
+        if apparent_temp > 40.0 or (temp >= 36.0 and effective_wind > 20.0):
+            return "🔴 ROSSO (Estremo)", 5, f"Percepita: {apparent_temp}°C. Rischio alto di colpo di calore."
+        elif apparent_temp > 34.0 or (solar_rad > 850 and temp > 30.0):
+            return "🟠 ARANCIONE (Pericolo)", 4, f"Percepita: {apparent_temp}°C. Sudorazione profusa > assorbimento gastrico."
+        elif 28.0 <= apparent_temp <= 34.0:
+            return "🟡 GIALLO (Attenzione)", 3, f"Percepita: {apparent_temp}°C. Incremento FC. Bere almeno 600-800 ml/h."
+        elif apparent_temp < 8.0 and effective_wind > 25.0:
+            return "🔵 BLU (Freddo)", 2, f"Percepita: {apparent_temp}°C. Dispersione termica elevata."
+        else:
+            return "🟢 VERDE (Standard)", 1, f"Percepita: {apparent_temp}°C. Finestra omeostatica ottimale."
+
+    def _get_convective_risk(self, cape, cin, temp):
+        if cape >= 1500:
+            if cin >= 200:
+                if temp >= 28.5:
+                    return "🔴 PERICOLO ESTREMO (INNESCO)", 5, f"MLCAPE: {cape} J/kg | CIN: {cin} J/kg. Accensione supercelle."
+                else:
+                    return "🟡 BOMBA A OROLOGERIA (INIBITA)", 3, f"MLCAPE: {cape} J/kg | CIN: {cin} J/kg. Convezione bloccata."
+            else:
+                return "🟠 ALLERTA TEMPORALI SEVERI", 4, f"MLCAPE: {cape} J/kg | CIN: {cin} J/kg. Rischio grandine e downburst."
+        elif 400 <= cape < 1500:
+            if cin >= 100:
+                return "🟢 STABILE (INIBITO)", 1, f"MLCAPE: {cape} J/kg | CIN: {cin} J/kg. Instabilità moderata inibita."
+            else:
+                return "🟡 RISCHIO ISOLATO", 3, f"MLCAPE: {cape} J/kg | CIN: {cin} J/kg. Possibili cumuli diurni."
+        else:
+            return "🟢 STABILE / SICURO", 1, f"MLCAPE: {cape} J/kg | CIN: {cin} J/kg. Assenza di energia convettiva severa."
+
+    @staticmethod
+    def _calculate_bearing(lat1, lon1, lat2, lon2):
+        lat1, lon1, lat2, lon2 = map(math.radians, [lat1, lon1, lat2, lon2])
+        dlon = lon2 - lon1
+        x = math.sin(dlon) * math.cos(lat2)
+        y = math.cos(lat1) * math.sin(lat2) - (math.sin(lat1) * math.cos(lat2) * math.cos(dlon))
+        return (math.degrees(math.atan2(x, y)) + 360) % 360
+
+    def _get_smart_checkpoints(self):
+        idxs = {0, len(self.df) - 1}
+        if "ele" in self.df.columns:
+            idxs.add(self.df["ele"].idxmin())
+            idxs.add(self.df["ele"].idxmax())
+
+        total_dist_km = self.df["cum_dist_km"].iloc[-1] if len(self.df) > 0 else 0
+        step_reale = max(2.5, min(total_dist_km / 10.0, 15.0))
+        self.current_step_km = step_reale
+
+        delta_dist_km = self.df["delta_dist_km"] if "delta_dist_km" in self.df.columns else self.df["cum_dist_km"].diff().fillna(0)
+        delta_ele_m = self.df["delta_ele_m"] if "delta_ele_m" in self.df.columns else pd.Series(0, index=self.df.index)
+
+        peso_orografico_km = (np.abs(delta_ele_m) * 10.0) / 1000.0
+        self.df["cum_dist_eq_km"] = (delta_dist_km + peso_orografico_km).cumsum()
+
+        last_eq_km = self.df.iloc[0]["cum_dist_eq_km"]
+        last_time = self.df.iloc[0]["estimated_time"]
+
+        for i in range(1, len(self.df)):
+            curr_row = self.df.iloc[i]
+            if (curr_row["cum_dist_eq_km"] - last_eq_km) >= step_reale or (curr_row["estimated_time"] - last_time).total_seconds() >= 3600:
+                idxs.add(i)
+                last_eq_km = curr_row["cum_dist_eq_km"]
+                last_time = curr_row["estimated_time"]
+
+        raw_kms = sorted([self.df.iloc[i]["cum_dist_km"] for i in idxs])
+        final_kms = []
+        if raw_kms:
+            final_kms.append(raw_kms[0])
+            for k in raw_kms[1:]:
+                if (k - final_kms[-1]) >= 1.0:
+                    final_kms.append(k)
+            if raw_kms[-1] not in final_kms:
+                if (raw_kms[-1] - final_kms[-1]) < 1.0:
+                    final_kms[-1] = raw_kms[-1]
+                else:
+                    final_kms.append(raw_kms[-1])
+        return final_kms
+
+    def analyze_4d_weather(self):
+        self.df["delta_dist_km"] = self.df["cum_dist_km"].diff().fillna(0)
+        self.df["delta_ele_m"] = self.df["ele"].diff().fillna(0) if "ele" in self.df.columns else 0.0
+        delta_dist_m = self.df["delta_dist_km"] * 1000.0
+        self.df["slope"] = np.where(delta_dist_m > 0, self.df["delta_ele_m"] / delta_dist_m, 0.0)
+
+        v_flat = self.avg_speed_kmh
+        v_min = 5.0
+        v_max = max(35.0, v_flat * 1.65)
+        pause_factor = 1.15
+        slope_vals = self.df["slope"].values
+        self.df["instant_speed_kmh"] = np.where(
+            slope_vals >= 0,
+            np.maximum(v_min, v_flat / (1.0 + 18.0 * slope_vals + 50.0 * (slope_vals ** 2))),
+            np.minimum(v_max, v_flat + 180.0 * np.abs(slope_vals)),
+        )
+
+        self.df["delta_time_hours"] = np.where(
+            self.df["instant_speed_kmh"] > 0,
+            (self.df["delta_dist_km"] / self.df["instant_speed_kmh"]) * pause_factor,
+            0.0,
+        )
+        self.df["cum_time_hours"] = self.df["delta_time_hours"].cumsum()
+        self.df["estimated_time"] = self.df["cum_time_hours"].apply(lambda x: self.ride_datetime + timedelta(hours=x))
+
+        checkpoints_raw = self._get_smart_checkpoints()
+        checkpoints = []
+        seen_cells = {}
+        step_griglia = 0.02
+
+        for km in checkpoints_raw:
+            idx = (self.df["cum_dist_km"] - km).abs().argsort()[:1].values[0]
+            row = self.df.iloc[idx]
+            cell_id = f"{np.round(row['lat'] / step_griglia) * step_griglia:.2f}_{np.round(row['lon'] / step_griglia) * step_griglia:.2f}"
+            current_time = row["estimated_time"]
+            if cell_id not in seen_cells or (current_time - seen_cells[cell_id]).total_seconds() >= 3600:
+                seen_cells[cell_id] = current_time
+                checkpoints.append(km)
+
+        if checkpoints_raw and checkpoints[-1] != checkpoints_raw[-1]:
+            checkpoints.append(checkpoints_raw[-1])
+
+        self.weather_checkpoints = []
+        temps = []
+        lats, lons, target_datetimes, elevations_gpx, checkpoint_kms = [], [], [], [], []
+        checkpoint_surfaces, checkpoint_bearings = [], []
+
+        for km in checkpoints:
+            idx = (self.df["cum_dist_km"] - km).abs().argsort()[:1].values[0]
+            row = self.df.iloc[idx]
+            lats.append(round(row["lat"], 4))
+            lons.append(round(row["lon"], 4))
+            target_datetimes.append(row["estimated_time"])
+            elevations_gpx.append(row["ele"] if "ele" in self.df.columns else 0.0)
+            checkpoint_kms.append(km)
+
+            is_gravel_pt = bool(row["is_gravel"]) if "is_gravel" in self.df.columns else False
+            checkpoint_surfaces.append("gravel" if is_gravel_pt else "asphalt")
+
+            if idx < len(self.df) - 1:
+                idx_next = min(idx + 3, len(self.df) - 1)
+                b_deg = self._calculate_bearing(row["lat"], row["lon"], self.df.iloc[idx_next]["lat"], self.df.iloc[idx_next]["lon"])
+            elif idx > 0:
+                b_deg = self._calculate_bearing(self.df.iloc[idx - 1]["lat"], self.df.iloc[idx - 1]["lon"], row["lat"], row["lon"])
+            else:
+                b_deg = np.nan
+            checkpoint_bearings.append(b_deg)
+
+        min_date = (min(target_datetimes) - timedelta(days=1)).strftime("%Y-%m-%d")
+        max_date = max(target_datetimes).strftime("%Y-%m-%d")
+        lats_str, lons_str = ",".join(map(str, lats)), ",".join(map(str, lons))
+        url = "https://api.open-meteo.com/v1/forecast"
+
+        params_base = {
+            "latitude": lats_str,
+            "longitude": lons_str,
+            "hourly": [
+                "temperature_2m", "apparent_temperature", "precipitation", "rain",
+                "snowfall", "snow_depth", "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m",
+                "soil_temperature_0cm", "soil_temperature_6cm",
+                "soil_moisture_0_to_1cm", "soil_moisture_1_to_3cm",
+                "dew_point_2m", "wet_bulb_temperature_2m", "relative_humidity_2m",
+                "cloud_cover", "cloud_cover_low", "cloud_cover_mid", "cloud_cover_high",
+                "uv_index", "is_day", "shortwave_radiation", "direct_radiation", "diffuse_radiation",
+                "visibility", "weather_code", "evapotranspiration", "vapour_pressure_deficit"
+            ],
+            "models": "italia_meteo_arpae_icon_2i,icon_d2,best_match",
+            "cell_selection": "land",
+            "start_date": min_date,
+            "end_date": max_date,
+            "timezone": "Europe/Rome",
+        }
+
+        r_base = requests.get(url, params=params_base, timeout=25)
+        r_base.raise_for_status()
+        data_list_base = r_base.json() if isinstance(r_base.json(), list) else [r_base.json()]
+
+        max_forecast_temp = -99.0
+        for item in data_list_base:
+            for k, vals in item.get("hourly", {}).items():
+                if k.startswith("temperature_2m") and vals:
+                    valid_v = [v for v in vals if v is not None]
+                    if valid_v:
+                        max_forecast_temp = max(max_forecast_temp, max(valid_v))
+
+        data_list_conv = []
+        if max_forecast_temp >= 16.0:
+            params_conv = {
+                "latitude": lats_str,
+                "longitude": lons_str,
+                "hourly": ["cape", "convective_inhibition", "lifted_index"],
+                "models": "italia_meteo_arpae_icon_2i,icon_d2,meteoswiss_icon_ch1",
+                "start_date": min_date,
+                "end_date": max_date,
+                "timezone": "Europe/Rome",
+            }
+            r_conv = requests.get(url, params=params_conv, timeout=25)
+            if r_conv.status_code == 200:
+                data_list_conv = r_conv.json() if isinstance(r_conv.json(), list) else [r_conv.json()]
+
+        WINTER_MAP_STYLES = {
+            "FREEZING_RAIN": ("#e74c3c", "🔴 GELICIDIO (Ghiaccio Vitreo)"),
+            "BLACK_ICE": ("#e67e22", "🟠 GHIACCIO NERO"),
+            "FREEZING_FOG": ("#e67e22", "🟠 GALAVERNA (Nebbia Gelata)"),
+            "EVAP_FREEZE": ("#e67e22", "🟠 RIGELO EVAPORATIVO"),
+            "FROST": ("#e67e22", "🟠 BRINA DA IRRAGGIAMENTO"),
+            "DENSE_FOG": ("#7f8c8d", "🟡 NEBBIA FITTA (< 800m)"),
+            "THAW_MUD": ("#f1c40f", "🟡 DISGELO GRAVEL (Fango)"),
+            "EXTREME_COLD": ("#1f618d", "🔵 FREDDO ESTREMO (<= -10°C)"),
+            "SEVERE_WINDCHILL": ("#2980b9", "🔵 FREDDO INTENSO (<= -5°C)"),
+            "COLD_DAMP": ("#5bc0de", "💧 FREDDO / UMIDO"),
+            "SAFE": ("#2ecc71", "🟢 FONDO REGOLARE"),
+        }
+
+        for i in range(len(data_list_base)):
+            km = checkpoint_kms[i]
+            target = target_datetimes[i]
+            elevation_gpx = elevations_gpx[i]
+            lat, lon = lats[i], lons[i]
+            surface_pt = checkpoint_surfaces[i]
+            bearing_deg = checkpoint_bearings[i]
+
+            hourly_base = pd.DataFrame(data_list_base[i]["hourly"])
+            hourly_base["time"] = pd.to_datetime(hourly_base["time"])
+
+            target_nearest = pd.to_datetime(target.strftime("%Y-%m-%dT%H:00"))
+            nearest_pos = int((hourly_base["time"] - target_nearest).abs().argsort().iloc[0])
+            w_row_base = hourly_base.iloc[nearest_pos]
+
+            used_models = set()
+            temp_api = self._fetch_var_base(w_row_base, "temperature_2m", used_models)
+            apparent_temp_api = self._fetch_var_base(w_row_base, "apparent_temperature", used_models)
+            rain = self._fetch_var_base(w_row_base, "precipitation", used_models)
+            wind = self._fetch_var_base(w_row_base, "wind_speed_10m", used_models)
+            wind_gusts = self._fetch_var_base(w_row_base, "wind_gusts_10m", used_models)
+            wind_dir = self._fetch_var_base(w_row_base, "wind_direction_10m", used_models)
+            soil = self._fetch_var_base(w_row_base, "soil_moisture_0_to_1cm", used_models)
+            dew = self._fetch_var_base(w_row_base, "dew_point_2m", used_models)
+            hum = self._fetch_var_base(w_row_base, "relative_humidity_2m", used_models)
+            solar_rad = self._fetch_var_base(w_row_base, "shortwave_radiation", used_models)
+            is_day = self._fetch_var_base(w_row_base, "is_day", used_models)
+
+            clouds_tot = self._fetch_var_base(w_row_base, "cloud_cover", used_models)
+            clouds_low = self._fetch_var_base(w_row_base, "cloud_cover_low", used_models)
+            clouds_mid = self._fetch_var_base(w_row_base, "cloud_cover_mid", used_models)
+            clouds_high = self._fetch_var_base(w_row_base, "cloud_cover_high", used_models)
+            uv = self._safe_get(w_row_base.get("uv_index_best_match", w_row_base.get("uv_index", 0)))
+
+            if used_models == {"ICON-2I"}:
+                used_model_name = "ICON-2I (2.2km) [100% Nativo]"
+            elif "ICON-2I" in used_models:
+                altri = "+".join(sorted(m for m in used_models if m != "ICON-2I"))
+                used_model_name = f"ICON-2I (2.2km) + Fallback {altri}"
+            elif "ICON-D2" in used_models:
+                used_model_name = "ICON-D2 (2.2km)"
+            elif used_models:
+                used_model_name = f"Globale ({'+'.join(sorted(used_models))})"
+            else:
+                used_model_name = "N/D"
+
+            if i < len(data_list_conv):
+                hourly_conv = pd.DataFrame(data_list_conv[i]["hourly"])
+                hourly_conv["time"] = pd.to_datetime(hourly_conv["time"])
+                w_row_conv = hourly_conv.iloc[(hourly_conv["time"] - target_nearest).abs().argsort()[:1]].iloc[0]
+
+                cape, m_cape = self._fetch_strict_conv(w_row_conv, "cape")
+                cin_raw, m_cin = self._fetch_strict_conv(w_row_conv, "convective_inhibition")
+                cin = abs(cin_raw)
+                lifted_index, _ = self._fetch_strict_conv(w_row_conv, "lifted_index")
+                conv_models = {m for m in (m_cape, m_cin) if m != "Assente"}
+                cape_origin = f"Nativo {'+'.join(sorted(conv_models))}" if conv_models else "Zero/Assente"
+            else:
+                cape, cin, lifted_index, cape_origin = 0.0, 0.0, 0.0, "Inibito (Inverno)"
+
+            elevation_api = self._safe_get(data_list_base[i].get("elevation", 0))
+            delta_h = elevation_gpx - elevation_api
+            temp_reale_aria = temp_api - (delta_h / 1000.0) * 6.5
+
+            idx_speed = (self.df["cum_dist_km"] - km).abs().argsort()[:1].values[0]
+            current_speed = float(self.df.iloc[idx_speed]["instant_speed_kmh"])
+
+            lens_cat, lens_desc = self._get_lens_recommendation(is_day, uv, clouds_tot)
+            conv_level, conv_severity, conv_desc = self._get_convective_risk(cape, cin, temp_reale_aria)
+
+            is_winter_regime = temp_reale_aria <= WINTER_REGIME_THRESHOLD_C
+
+            if is_winter_regime:
+                df_norm = prepare_icon2i_dataframe(
+                    hourly_base,
+                    elevation_delta_m=delta_h,
+                    track_bearing_deg=bearing_deg,
+                    instant_speed_kmh=current_speed,
+                    surface_type=surface_pt,
+                )
+                winter_eval = self.winter_engine.evaluate(df_norm, bike_speed_kmh=current_speed)
+                w_winter = winter_eval.iloc[nearest_pos]
+
+                therm_level, therm_severity, therm_desc = map_winter_to_core_alarm(w_winter)
+                temp_reale_aria = float(w_winter["temp_2m_c"])
+                apparent_ciclista = round(float(w_winter["wind_chill_bike_c"]), 1)
+                t_surf_local = round(float(w_winter["t_surf_local_c"]), 1)
+                frost_pt = round(float(w_winter["frost_point_c"]), 1)
+                w_road_val = round(float(w_winter["w_road_idx"]), 2)
+                winter_code = str(w_winter["alert_code"])
+                map_color, map_condition = WINTER_MAP_STYLES.get(winter_code, ("#2ecc71", "🟢 FONDO REGOLARE"))
+            else:
+                apparent_ciclista = self._calculate_apparent_temp(temp_reale_aria, hum, wind, current_speed)
+                therm_level, therm_severity, therm_desc = self._get_thermal_alarm(temp_reale_aria, apparent_ciclista, wind, solar_rad)
+                t_surf_local = round(temp_reale_aria, 1)
+                frost_pt = round(dew, 1)
+                w_road_val = 0.0
+                winter_code = "SUMMER_MODE"
+                map_color, map_condition = None, None
+
+            w_data = {
+                "km": int(km),
+                "time": target.strftime("%H:%M"),
+                "model": used_model_name,
+                "cape_origin": cape_origin,
+                "lat": lat,
+                "lon": lon,
+                "temp": round(temp_reale_aria, 1),
+                "apparent_temp_api": round(apparent_temp_api, 1),
+                "apparent_temp": apparent_ciclista,
+                "rain": rain,
+                "wind": wind,
+                "wind_gusts": max(wind, wind_gusts),
+                "wind_dir": wind_dir,
+                "soil": soil,
+                "dew": dew,
+                "hum": hum,
+                "uv": uv,
+                "solar_rad": solar_rad,
+                "cape": cape,
+                "cin": cin,
+                "lifted_index": lifted_index,
+                "clouds": clouds_tot,
+                "c_low": clouds_low,
+                "c_mid": clouds_mid,
+                "c_high": clouds_high,
+                "elevation_gpx": elevation_gpx,
+                "lens_cat": lens_cat,
+                "lens_desc": lens_desc,
+                "alarm_level": therm_level,
+                "alarm_severity": therm_severity,
+                "alarm_desc": therm_desc,
+                "conv_level": conv_level,
+                "conv_severity": conv_severity,
+                "conv_desc": conv_desc,
+                "is_winter": is_winter_regime,
+                "surface_type": surface_pt,
+                "t_surf": t_surf_local,
+                "frost_point": frost_pt,
+                "w_road_idx": w_road_val,
+                "winter_code": winter_code,
+                "map_color": map_color,
+                "map_condition": map_condition,
+            }
+            self.weather_checkpoints.append(w_data)
+            temps.append(w_data["temp"])
+
+        if temps:
+            self.avg_ride_temp = sum(temps) / len(temps)
+
+    def calculate_physics(self):
+        target_ant_base = self.base_pressure["front"]
+        target_post_base = self.base_pressure["rear"]
+        delta_terrain_bar = self.base_pressure.get("delta_terrain_bar", 0.0)
+        delta_terrain_pct = self.base_pressure.get("delta_terrain_pct", 0.0)
+        notes = []
+
+        if not self.weather_checkpoints:
+            return {
+                "ride_temp": 15.0,
+                "min_apparent": 15.0,
+                "max_temp": 15.0,
+                "target_ant": target_ant_base,
+                "target_post": target_post_base,
+                "pump_ant": target_ant_base,
+                "pump_post": target_post_base,
+                "delta_total_bar": delta_terrain_bar,
+                "delta_total_pct": delta_terrain_pct,
+                "delta_terrain_bar": delta_terrain_bar,
+                "delta_grip_bar": 0.0,
+                "delta_thermal_bar": 0.0,
+		"delta_meteo_bar": 0.0,
+                "notes": ["⚠️ Meteo non disponibile"],
+                "min_spread": 10.0,
+            }
+
+        max_rain = max(w["rain"] for w in self.weather_checkpoints)
+        avg_soil = float(np.mean([w["soil"] for w in self.weather_checkpoints]))
+        max_hum = max(w["hum"] for w in self.weather_checkpoints)
+        max_w_road = max(w.get("w_road_idx", 0.0) for w in self.weather_checkpoints)
+        min_apparent = min(w["apparent_temp"] for w in self.weather_checkpoints)
+        max_temp = max(w["temp"] for w in self.weather_checkpoints)
+
+        has_ice_or_frost = any(
+            w.get("winter_code") in {"BLACK_ICE", "FREEZING_RAIN", "FREEZING_FOG", "EVAP_FREEZE", "FROST"}
+            for w in self.weather_checkpoints
+        )
+
+        min_dew_spread = min(w["temp"] - w["dew"] for w in self.weather_checkpoints)
+
+        rain_corr = 0.15 if max_rain > 0.2 else 0.0
+        ice_corr = 0.15 if has_ice_or_frost else 0.0
+        soil_corr = 0.10 if avg_soil > 0.40 else 0.0
+        wet_mem_corr = 0.10 if (max_w_road >= 0.30 and rain_corr == 0.0) else 0.0
+        slick_corr = 0.10 if (min_dew_spread < 2.5 or max_hum > 92) else 0.0
+        grip_correction = max(rain_corr, ice_corr, soil_corr, wet_mem_corr, slick_corr)
+
+        if ice_corr > 0:
+            notes.append("❄️ Ghiaccio o brina previsti: -0.15 bar per aumentare l'impronta a terra.")
+        if rain_corr > 0:
+            notes.append(f"🌧️ Pioggia prevista ({max_rain:.1f} mm): -0.15 bar per aderenza sul bagnato.")
+        if wet_mem_corr > 0:
+            notes.append(f"💧 Asfalto ancora umido da piogge recenti (W_road={max_w_road:.2f}): -0.10 bar.")
+        if soil_corr > 0:
+            notes.append("💩 Terreno saturo: -0.10 bar.")
+        if slick_corr > 0 and max(rain_corr, ice_corr, wet_mem_corr) == 0:
+            notes.append("💧 Umidità/rugiada elevata: -0.10 bar.")
+
+        target_ant_ride = max(MIN_ABSOLUTE_PRESSURE_BAR, target_ant_base - grip_correction)
+        target_post_ride = max(MIN_ABSOLUTE_PRESSURE_BAR, target_post_base - grip_correction)
+
+        # Riferimento normalizzato su strada per calcolare il delta termico puro
+        target_ref_ride = max(MIN_ABSOLUTE_PRESSURE_BAR, REF_ROAD_PRESSURE_BAR - grip_correction)
+
+        p_atm_pump = self._get_atm_pressure_bar(self.pump_elevation_m)
+        t_pump_k = self.pump_temp_c + 273.15
+
+        required_pump_fronts, required_pump_rears, required_pump_refs = [], [], []
+
+        for w in self.weather_checkpoints:
+            p_atm_cp = self._get_atm_pressure_bar(w["elevation_gpx"])
+            t_int_tire = self._estimate_internal_tire_temp(w["temp"], w["solar_rad"], w["soil"])
+            t_int_k = t_int_tire + 273.15
+
+            required_pump_fronts.append((target_ant_ride + p_atm_cp) * (t_pump_k / t_int_k) - p_atm_pump)
+            required_pump_rears.append((target_post_ride + p_atm_cp) * (t_pump_k / t_int_k) - p_atm_pump)
+            required_pump_refs.append((target_ref_ride + p_atm_cp) * (t_pump_k / t_int_k) - p_atm_pump)
+
+        pump_ant = round(float(np.mean(required_pump_fronts)), 2)
+        pump_post = round(float(np.mean(required_pump_rears)), 2)
+        pump_ref = round(float(np.mean(required_pump_refs)), 2)
+
+        delta_grip_bar = round(-grip_correction, 2)
+        delta_thermal_bar = round(pump_ref - target_ref_ride, 2)
+        delta_meteo_bar = round(delta_grip_bar + delta_thermal_bar, 2)
+        delta_total_bar = round(delta_terrain_bar + delta_meteo_bar, 2)
+        delta_total_pct = round((delta_total_bar / REF_ROAD_PRESSURE_BAR) * 100.0, 1)
+
+        if abs(delta_thermal_bar) >= 0.02:
+            verso = "in più" if delta_thermal_bar > 0 else "in meno"
+            notes.append(
+                f"🌡️ Compensazione temperatura ({self.pump_temp_c:.0f}°C → {self.avg_ride_temp:.1f}°C): "
+                f"gonfia {abs(delta_thermal_bar):.2f} bar {verso} alla pompa."
+            )
+
+        return {
+            "ride_temp": round(self.avg_ride_temp, 1),
+            "min_apparent": round(min_apparent, 1),
+            "max_temp": round(max_temp, 1),
+            "target_ant": round(target_ant_ride, 2),
+            "target_post": round(target_post_ride, 2),
+            "pump_ant": pump_ant,
+            "pump_post": pump_post,
+            "delta_total_bar": delta_total_bar,
+            "delta_total_pct": delta_total_pct,
+            "delta_terrain_bar": delta_terrain_bar,
+            "delta_grip_bar": delta_grip_bar,
+            "delta_thermal_bar": delta_thermal_bar,
+	    "delta_meteo_bar": delta_meteo_bar,
+            "notes": notes,
+            "min_spread": round(min_dew_spread, 1),
+            "has_ice_or_frost": has_ice_or_frost,
+            "max_rain": round(max_rain, 1),
+            "max_w_road": round(max_w_road, 2),
+        }
+
+    def _generate_hybrid_wind_field(self, step_bici_km=0.25, step_griglia_meteo=0.02, min_wind_speed=5.0):
+        if not self.weather_checkpoints:
+            return []
+
+        df_wind = self.df.copy()
+        calcola_bearing_vec = np.vectorize(self._calculate_bearing)
+        df_wind["bearing"] = calcola_bearing_vec(
+            df_wind["lat"],
+            df_wind["lon"],
+            df_wind["lat"].shift(-1).fillna(df_wind["lat"]),
+            df_wind["lon"].shift(-1).fillna(df_wind["lon"]),
+        )
+        df_wind["b_sin"] = np.sin(np.radians(df_wind["bearing"]))
+        df_wind["b_cos"] = np.cos(np.radians(df_wind["bearing"]))
+        df_wind["segment_id"] = (df_wind["cum_dist_km"] // step_bici_km).astype(int)
+
+        track_smoothed = df_wind.groupby("segment_id").agg({
+            "lat": "mean",
+            "lon": "mean",
+            "cum_dist_km": "mean",
+            "b_sin": "mean",
+            "b_cos": "mean",
+        }).reset_index()
+
+        track_smoothed["bike_bearing"] = (np.degrees(np.arctan2(track_smoothed["b_sin"], track_smoothed["b_cos"])) + 360) % 360
+        track_smoothed["grid_lat"] = (track_smoothed["lat"] / step_griglia_meteo).round() * step_griglia_meteo
+        track_smoothed["grid_lon"] = (track_smoothed["lon"] / step_griglia_meteo).round() * step_griglia_meteo
+
+        df_weather = pd.DataFrame(self.weather_checkpoints)
+        df_weather["km"] = df_weather["km"].astype(float)
+        df_weather = df_weather.sort_values("km")
+        track_smoothed = track_smoothed.sort_values("cum_dist_km")
+
+        track_smoothed["bike_lat"] = track_smoothed["lat"]
+        track_smoothed["bike_lon"] = track_smoothed["lon"]
+
+        merged = pd.merge_asof(
+            track_smoothed,
+            df_weather,
+            left_on="cum_dist_km",
+            right_on="km",
+            direction="nearest",
+        )
+
+        merged = merged[(merged["wind"] > min_wind_speed) | (merged["wind_gusts"] >= 28.0)].copy()
+        if merged.empty:
+            return []
+
+        theta_rad = np.radians(merged["wind_dir"] - merged["bike_bearing"])
+        merged["v_frontale"] = merged["wind"] * np.cos(theta_rad)
+        merged["v_laterale"] = merged["wind"] * np.sin(theta_rad)
+
+        result_df = pd.DataFrame({
+            "cum_dist_km": merged["cum_dist_km"],
+            "lat": merged["bike_lat"],
+            "lon": merged["bike_lon"],
+            "grid_lat": merged["grid_lat"],
+            "grid_lon": merged["grid_lon"],
+            "v_frontale": merged["v_frontale"],
+            "v_laterale": merged["v_laterale"],
+            "wind_speed": merged["wind"],
+            "wind_gusts": merged["wind_gusts"],
+            "wind_dir": merged["wind_dir"],
+            "bike_bearing": merged["bike_bearing"],
+        })
+        return result_df.to_dict(orient="records")
+
+
+class WeatherVisualizerPro(WeatherCorePro):
+    def _apply_right_hand_traffic_offset(self, df, offset_meters=8.0):
+        df_vis = df.copy()
+        lats = df_vis["lat"].values
+        lons = df_vis["lon"].values
+        new_lats = np.zeros(len(lats))
+        new_lons = np.zeros(len(lons))
+        meters_per_degree = 111320.0
+
+        for i in range(len(lats)):
+            if i < len(lats) - 1:
+                lat1, lon1, lat2, lon2 = lats[i], lons[i], lats[i + 1], lons[i + 1]
+            else:
+                lat1, lon1, lat2, lon2 = lats[i - 1], lons[i - 1], lats[i], lons[i]
+
+            alpha = self._calculate_bearing(lat1, lon1, lat2, lon2)
+            perp_rad = math.radians((alpha + 90) % 360)
+            new_lats[i] = lat1 + (offset_meters / meters_per_degree) * math.cos(perp_rad)
+            new_lons[i] = lon1 + (offset_meters / (meters_per_degree * math.cos(math.radians(lat1)))) * math.sin(perp_rad)
+
+        df_vis["lat"] = new_lats
+        df_vis["lon"] = new_lons
+        return df_vis
+
+    def build_rider_briefing(self, phys):
+        """Genera un briefing pratico in linguaggio chiaro per chi pedala."""
+        if not self.weather_checkpoints:
+            return {
+                "banner_type": "info",
+                "headline": "Dati meteo non disponibili per il percorso.",
+                "clothing": "Abbigliamento standard.",
+                "grip_summary": "Nessun dato fondo.",
+                "wind_summary": "Nessun dato vento.",
+                "main_lens": "Cat 2 (Viola/Marrone)",
+            }
+
+        worst_therm = max(self.weather_checkpoints, key=lambda x: (x["alarm_severity"], -x["apparent_temp"]))
+        worst_conv = max(self.weather_checkpoints, key=lambda x: x["conv_severity"])
+        any_winter = any(w.get("is_winter", False) for w in self.weather_checkpoints)
+
+        # Banner principale
+        if any_winter:
+            sev = worst_therm["alarm_severity"]
+            if sev >= 5:
+                banner_type = "error"
+            elif sev >= 4:
+                banner_type = "warning"
+            else:
+                banner_type = "info"
+            headline = f"{worst_therm['alarm_level']} — {worst_therm['alarm_desc']}"
+        else:
+            if worst_conv["conv_severity"] >= 4 or worst_therm["alarm_severity"] >= 4:
+                banner_type = "error"
+            elif worst_conv["conv_severity"] == 3 or worst_therm["alarm_severity"] == 3:
+                banner_type = "warning"
+            else:
+                banner_type = "success"
+            headline = (
+                f"{worst_conv['conv_level']} | {worst_therm['alarm_level']} — "
+                f"{worst_therm['alarm_desc']}"
+            )
+
+        # Consiglio abbigliamento pratico
+        min_app = phys["min_apparent"]
+        max_t = phys["max_temp"]
+        if min_app <= -2.0:
+            clothing = (
+                f"Inverno pieno (percepita fino a {min_app:.1f}°C): giacca invernale antivento, "
+                "intimo termico pesante, guanti invernali, copriscarpe e scaldacollo/sottocasco."
+            )
+        elif min_app <= 5.0:
+            clothing = (
+                f"Freddo in sella (percepita fino a {min_app:.1f}°C, max {max_t:.1f}°C): "
+                "intimo termico + maglia manica lunga con gilet o giacca antivento leggera, guanti lunghi."
+            )
+        elif min_app <= 12.0:
+            clothing = (
+                f"Fresco (percepita {min_app:.1f}°C → {max_t:.1f}°C): "
+                "kit autunnale a strati (manicotti + gilet antivento ripiegabile per le discese)."
+            )
+        elif max_t >= 28.0:
+            clothing = (
+                f"Caldo ({max_t:.1f}°C): maglia estiva traspirante aperta, crema solare e "
+                "almeno 700–800 ml/h di idratazione con sali."
+            )
+        else:
+            clothing = f"Temperatura ideale ({min_app:.1f}°C → {max_t:.1f}°C): completino estivo con mantellina leggera."
+
+        # Sintesi fondo
+        if phys["has_ice_or_frost"]:
+            grip_summary = "Attenzione a brina o ghiaccio su strisce bianche, ponti e tratti in ombra: guida fluida senza pieghe brusche."
+        elif phys["max_rain"] > 0.2:
+            grip_summary = f"Pioggia prevista (fino a {phys['max_rain']} mm): asfalto scivoloso e spazi di frenata allungati."
+        elif phys["max_w_road"] >= 0.30:
+            grip_summary = "Fondo ancora umido/bagnato da piogge recenti anche senza precipitazioni in atto."
+        else:
+            grip_summary = "Fondo prevalentemente asciutto con aderenza regolare."
+
+        # Sintesi vento
+        max_wind = max(w["wind"] for w in self.weather_checkpoints)
+        max_gust = max(w.get("wind_gusts", w["wind"]) for w in self.weather_checkpoints)
+        grid = self._generate_hybrid_wind_field(step_bici_km=0.5, min_wind_speed=8.0)
+        if grid:
+            head_pct = int(round(100 * sum(1 for c in grid if c["v_frontale"] > 9.0) / len(grid)))
+            tail_pct = int(round(100 * sum(1 for c in grid if c["v_frontale"] < -9.0) / len(grid)))
+            wind_summary = (
+                f"Vento fino a {max_wind:.0f} km/h (raffiche {max_gust:.0f} km/h). "
+                f"Circa {head_pct}% dei tratti esposti controvento e {tail_pct}% a favore."
+            )
+        else:
+            wind_summary = f"Vento debole lungo il tracciato (max {max_wind:.0f} km/h, raffiche {max_gust:.0f} km/h)."
+
+        lens_counts = {}
+        for w in self.weather_checkpoints:
+            lens_counts[w["lens_cat"]] = lens_counts.get(w["lens_cat"], 0) + 1
+        main_lens = max(lens_counts, key=lens_counts.get)
+
+        return {
+            "banner_type": banner_type,
+            "headline": headline,
+            "clothing": clothing,
+            "grip_summary": grip_summary,
+            "wind_summary": wind_summary,
+            "main_lens": main_lens,
+        }
+
+    def generate_combined_map(self, exposure_level=3):
+        # 1 = Riparato (soglia più alta -> filtra brezze) | 5 = Esposto (soglia più bassa -> segnala anche venti moderati)
+        scale_factor = 1.0 - (exposure_level - 3) * 0.15
+        t_head = 11.0 * scale_factor
+        t_tail = -10.0 * scale_factor
+        t_cross = 14.0 * scale_factor
+
+        start_lat = self.df.iloc[0]["lat"]
+        start_lon = self.df.iloc[0]["lon"]
+
+        m = folium.Map(location=[start_lat, start_lon], zoom_start=11, tiles="CartoDB positron")
+
+        folium.TileLayer(
+            tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+            attr="Esri",
+            name="Satellite",
+            overlay=False,
+            control=True,
+        ).add_to(m)
+
+        folium.Marker([start_lat, start_lon], tooltip="🟢 PARTENZA", icon=folium.Icon(color="green", icon="play", prefix="fa")).add_to(m)
+        end_lat, end_lon = self.df.iloc[-1]["lat"], self.df.iloc[-1]["lon"]
+        folium.Marker([end_lat, end_lon], tooltip="🏁 ARRIVO", icon=folium.Icon(color="red", icon="flag", prefix="fa")).add_to(m)
+
+        df_vis = self._apply_right_hand_traffic_offset(self.df, offset_meters=8.0)
+
+        weather_layer = folium.FeatureGroup(name=f"🌦️ Traccia Meteo ({CURRENT_MODEL})", show=True)
+
+        for i, w in enumerate(self.weather_checkpoints):
+            km_start = w["km"]
+            km_end = self.weather_checkpoints[i + 1]["km"] if i + 1 < len(self.weather_checkpoints) else df_vis["cum_dist_km"].iloc[-1]
+
+            segment_df = df_vis[(df_vis["cum_dist_km"] >= km_start) & (df_vis["cum_dist_km"] <= km_end)]
+            if segment_df.empty:
+                continue
+
+            segment_coords = list(zip(segment_df["lat"], segment_df["lon"]))
+            line_weight = 8
+
+            if w.get("is_winter") and w.get("map_color"):
+                line_color = w["map_color"]
+                condition = w["map_condition"]
+                if w["alarm_severity"] <= 1 and w["winter_code"] == "SAFE":
+                    line_weight = 6
+                popup_html = (
+                    f"<b>Tratto {int(km_start)} - {int(km_end)} km ({w['time']})</b><br>"
+                    f"Modello: {w['model']} | Fondo: {w.get('surface_type', 'asphalt')}<br>"
+                    f"<b>{condition}</b><br>"
+                    f"Aria: {w['temp']}°C (Percepita: {w['apparent_temp']}°C)<br>"
+                    f"Suolo: {w['t_surf']}°C | Punto Brina: {w['frost_point']}°C<br>"
+                    f"Bagnato Stradale (W_road): {w['w_road_idx']:.2f} | Vento: {w['wind']} km/h<br>"
+                    f"<small>{w['alarm_desc']}</small>"
+                )
+            else:
+                if w["conv_severity"] >= 5:
+                    line_color, condition = "#800080", "⚡ SUPERCELLA / ESTREMO"
+                elif w["conv_severity"] == 4:
+                    line_color, condition = "#c0392b", "⛈️ TEMPORALE SEVERO"
+                elif w["alarm_severity"] >= 5:
+                    line_color, condition = "#e74c3c", "🔥 RISCHIO COLPO DI CALORE"
+                elif w["rain"] > 1.0:
+                    line_color, condition = "#2980b9", f"🌧️ PIOGGIA FORTE ({w['rain']}mm)"
+                elif w["soil"] > 0.45:
+                    line_color, condition = "#8e44ad", f"💩 FANGO PROFONDO (Sat: {w['soil']})"
+                elif w["wind"] > 25:
+                    line_color, condition = "#d35400", f"💨 VENTO FORTE ({w['wind']}km/h)"
+                elif w["alarm_severity"] >= 3:
+                    line_color, condition = "#f39c12", "☀️ STRESS TERMICO"
+                elif w["rain"] > 0.1:
+                    line_color, condition = "#3498db", f"💧 PIOGGIA LEGGERA ({w['rain']}mm)"
+                else:
+                    line_color, condition = "#2ecc71", "🟢 CONDIZIONI OTTIMALI"
+                    line_weight = 6
+
+                popup_html = (
+                    f"<b>Tratto {int(km_start)} - {int(km_end)} km ({w['time']})</b><br>"
+                    f"Modello: {w['model']}<br>"
+                    f"Aria: {w['temp']}°C (Perc: {w['apparent_temp']}°C)<br>"
+                    f"Vento: {w['wind']} km/h"
+                )
+
+            folium.PolyLine(
+                locations=segment_coords,
+                color=line_color,
+                weight=line_weight,
+                opacity=0.9,
+                tooltip=f"Km {int(km_start)}: {condition} | Aria: {w['temp']}°C (Perc: {w['apparent_temp']}°C)",
+                popup=folium.Popup(popup_html, max_width=320),
+            ).add_to(weather_layer)
+
+        weather_layer.add_to(m)
+
+        # Layer Vento (direzione dal vento medio, raffiche trattate come scalare di turbolenza)
+        grid_cells = self._generate_hybrid_wind_field(step_bici_km=0.25, step_griglia_meteo=0.02, min_wind_speed=5.0)
+
+        if grid_cells:
+            wind_arrow_cluster = plugins.MarkerCluster(
+                name="➤ Vettori Vento (Zoom per rivelare)",
+                options={
+                    "disableClusteringAtZoom": 13,
+                    "spiderfyOnMaxZoom": False,
+                    "maxClusterRadius": 200,
+                    "showCoverageOnHover": False,
+                },
+            )
+
+            for cell in grid_cells:
+                wind_speed = cell["wind_speed"]
+                wind_gusts = cell.get("wind_gusts", wind_speed)
+                wind_dir = cell["wind_dir"]
+                impatto_frontale = cell["v_frontale"]
+                impatto_laterale = cell["v_laterale"]
+
+                gust_factor = wind_gusts / max(wind_speed, 1.0)
+                is_turbulent_gust = (wind_gusts >= 30.0) or (gust_factor >= 1.7 and wind_gusts >= 25.0)
+
+                is_headwind = impatto_frontale > t_head
+                is_tailwind = impatto_frontale < t_tail
+                is_crosswind = abs(impatto_laterale) > t_cross
+
+                if not (is_headwind or is_crosswind or is_tailwind or is_turbulent_gust):
+                    continue
+
+                if is_headwind and is_crosswind:
+                    alert_impatto, color = "🔴 Contro-Laterale", "rgba(211, 84, 0, 0.95)"
+                elif is_tailwind and is_crosswind:
+                    alert_impatto, color = "🟢 A Favore-Laterale", "rgba(39, 174, 96, 0.95)"
+                elif is_headwind:
+                    alert_impatto, color = "🔴 Controvento", "rgba(231, 76, 60, 0.95)"
+                elif is_tailwind:
+                    alert_impatto, color = "🟢 A Favore", "rgba(46, 204, 113, 0.95)"
+                elif is_crosswind:
+                    alert_impatto, color = "🟠 Laterale", "rgba(243, 156, 18, 0.95)"
+                else:
+                    alert_impatto, color = "⚠️ Turbolenza / Raffiche", "rgba(155, 89, 182, 0.95)"
+
+                arrow_angle = (wind_dir + 90) % 360
+                arrow_size = int(np.clip(18 + (wind_speed * 0.35), 20, 32))
+                tipo_frontale = "Freno Aerodinamico" if impatto_frontale > 0 else "Spinta Aerodinamica"
+                direzione_laterale = "da Destra" if impatto_laterale > 0 else "da Sinistra"
+
+                gust_line = (
+                    f"<b>⚠️ Raffiche (adirezionali): {wind_gusts:.1f} km/h (G={gust_factor:.1f}x)</b><br>"
+                    if is_turbulent_gust
+                    else f"Raffiche max: {wind_gusts:.1f} km/h<br>"
+                )
+
+                tooltip_html = (
+                    f"<b>{alert_impatto}</b><br>"
+                    f"Vento medio: {wind_speed:.1f} km/h<br>"
+                    f"{gust_line}"
+                    f"{tipo_frontale}: {abs(impatto_frontale):.1f} km/h<br>"
+                    f"Forza Laterale ({direzione_laterale}): {abs(impatto_laterale):.1f} km/h<br>"
+                    f"<small><i>Esposizione: {exposure_level}/5</i></small>"
+                )
+
+                icon_html = f"""
+                <div style="
+                    width: 32px; height: 32px;
+                    display: flex; align-items: center; justify-content: center;
+                    transform: rotate({arrow_angle}deg);
+                    font-size: {arrow_size}px;
+                    color: {color};
+                    text-shadow: 1px 1px 3px rgba(0,0,0,0.8);
+                    ">
+                    ➤
+                </div>
+                """
+
+                folium.Marker(
+                    location=[cell["lat"], cell["lon"]],
+                    icon=folium.DivIcon(html=icon_html, icon_anchor=(16, 16)),
+                    tooltip=tooltip_html,
+                ).add_to(wind_arrow_cluster)
+
+            wind_arrow_cluster.add_to(m)
+
+        # Fontanelle lungo il percorso
+        for w_stop in self.parent.smart_water_stops:
+            folium.Marker(
+                [w_stop["lat"], w_stop["lon"]],
+                tooltip=f"🚰 Fontana (km {w_stop['km_ref']})",
+                icon=folium.Icon(color="blue", icon="tint", prefix="fa"),
+            ).add_to(m)
+
+        folium.LayerControl().add_to(m)
+        return m
