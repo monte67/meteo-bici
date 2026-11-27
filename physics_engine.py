@@ -259,7 +259,16 @@ class WinterPhysicsEngine:
 
         cond_freezing_rain = np.isin(wcode, [56, 57, 66, 67]) | ((rain_mm > 0.1) & (t_air <= 0.5))
 
-        fog_signal = (vis_m < self.cfg.fog_visibility_m) | (np.isin(wcode, [45, 48]) & (vis_m < 2000.0))
+        t_dew = out["dew_point_2m_c"].to_numpy(dtype=np.float64)
+        clouds_low = out["cloud_cover_low_pct"].fillna(50.0).to_numpy(dtype=np.float64)
+        sw_rad = out["shortwave_rad_wm2"].fillna(0.0).to_numpy(dtype=np.float64)
+        dew_spread = t_air - t_dew
+
+        fog_raw = ((vis_m > 0.0) & (vis_m < self.cfg.fog_visibility_m)) | (
+            np.isin(wcode, [45, 48]) & ((vis_m <= 0.0) | (vis_m < 2000.0))
+        )
+        fog_thermo_ok = (dew_spread <= 2.2) & ~((clouds_low < 15.0) & (sw_rad > 120.0))
+        fog_signal = fog_raw & fog_thermo_ok
         cond_freezing_fog = fog_signal & (t_air <= 0.0)
         cond_dense_fog = fog_signal & (t_air > 0.0)
 
