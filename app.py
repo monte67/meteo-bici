@@ -186,6 +186,7 @@ if st.session_state.get("ready"):
                 "Soil": round(w["soil"], 3),
                 "Vento / Raff. (km/h)": f"{w['wind']:.0f} / {w.get('wind_gusts', w['wind']):.0f}",
                 "Nubi L/M/H (%)": f"{int(w['c_low'])}/{int(w['c_mid'])}/{int(w['c_high'])}",
+                "Vis / Code": f"{w.get('visibility', 10000)}m / {w.get('weather_code', 0)}",
                 "UV": w["uv"],
                 "Lenti": w["lens_cat"],
                 "Modello": w["model"],
