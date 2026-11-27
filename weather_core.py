@@ -793,6 +793,8 @@ class WeatherCorePro:
                 t_surf_local = round(float(w_winter["t_surf_local_c"]), 1)
                 frost_pt = round(float(w_winter["frost_point_c"]), 1)
                 w_road_val = round(float(w_winter["w_road_idx"]), 2)
+				vis_val = int(w_winter["visibility_m"])
+                wcode_val = int(w_winter["weather_code"])
                 winter_code = str(w_winter["alert_code"])
                 map_color, map_condition = WINTER_MAP_STYLES.get(winter_code, ("#2ecc71", "🟢 FONDO REGOLARE"))
             else:
@@ -801,6 +803,8 @@ class WeatherCorePro:
                 t_surf_local = round(temp_reale_aria, 1)
                 frost_pt = round(dew, 1)
                 w_road_val = 0.0
+				vis_val = int(w_winter["visibility_m"])
+                wcode_val = int(w_winter["weather_code"])
                 winter_code = "SUMMER_MODE"
                 map_color, map_condition = None, None
 
@@ -844,6 +848,8 @@ class WeatherCorePro:
                 "t_surf": t_surf_local,
                 "frost_point": frost_pt,
                 "w_road_idx": w_road_val,
+				"visibility": vis_val,
+                "weather_code": wcode_val,
                 "winter_code": winter_code,
                 "map_color": map_color,
                 "map_condition": map_condition,
