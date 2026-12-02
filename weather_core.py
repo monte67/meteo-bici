@@ -615,9 +615,9 @@ class WeatherCorePro:
         self.weather_checkpoints = []
         temps = []
         lats, lons, target_datetimes, elevations_gpx, checkpoint_kms = [], [], [], [], []
-        checkpoint_surfaces, checkpoint_bearings = [], []
+        checkpoint_surfaces, checkpoint_bearings, checkpoint_has_gravel = [], [], []
 
-        for km in checkpoints:
+        for c_i, km in enumerate(checkpoints):
             idx = (self.df["cum_dist_km"] - km).abs().argsort()[:1].values[0]
             row = self.df.iloc[idx]
             lats.append(round(row["lat"], 4))
@@ -628,6 +628,11 @@ class WeatherCorePro:
 
             is_gravel_pt = bool(row["is_gravel"]) if "is_gravel" in self.df.columns else False
             checkpoint_surfaces.append("gravel" if is_gravel_pt else "asphalt")
+
+            km_next = checkpoints[c_i + 1] if c_i + 1 < len(checkpoints) else self.df["cum_dist_km"].iloc[-1]
+            sector_df = self.df[(self.df["cum_dist_km"] >= km) & (self.df["cum_dist_km"] <= km_next)]
+            sector_has_gravel = bool(sector_df["is_gravel"].any()) if "is_gravel" in sector_df.columns else False
+            checkpoint_has_gravel.append(sector_has_gravel)
 
             if idx < len(self.df) - 1:
                 idx_next = min(idx + 3, len(self.df) - 1)
@@ -710,6 +715,7 @@ class WeatherCorePro:
             elevation_gpx = elevations_gpx[i]
             lat, lon = lats[i], lons[i]
             surface_pt = checkpoint_surfaces[i]
+            sector_has_gravel = checkpoint_has_gravel[i]
             bearing_deg = checkpoint_bearings[i]
 
             hourly_base = pd.DataFrame(data_list_base[i]["hourly"])
@@ -783,6 +789,7 @@ class WeatherCorePro:
                     track_bearing_deg=bearing_deg,
                     instant_speed_kmh=current_speed,
                     surface_type=surface_pt,
+                    is_gravel=sector_has_gravel,
                 )
                 winter_eval = self.winter_engine.evaluate(df_norm, bike_speed_kmh=current_speed)
                 w_winter = winter_eval.iloc[nearest_pos]
@@ -795,6 +802,7 @@ class WeatherCorePro:
                 w_road_val = round(float(w_winter["w_road_idx"]), 2)
                 vis_val = int(w_winter["visibility_m"])
                 wcode_val = int(w_winter["weather_code"])
+                gravel_only_val = bool(w_winter["gravel_only_ice"]) if "gravel_only_ice" in w_winter else False
                 winter_code = str(w_winter["alert_code"])
                 map_color, map_condition = WINTER_MAP_STYLES.get(winter_code, ("#2ecc71", "🟢 FONDO REGOLARE"))
             else:
@@ -805,9 +813,10 @@ class WeatherCorePro:
                 w_road_val = 0.0
                 vis_val = int(self._fetch_var_base(w_row_base, "visibility", used_models) or 10000)
                 wcode_val = int(self._fetch_var_base(w_row_base, "weather_code", used_models))
+                gravel_only_val = False
                 winter_code = "SUMMER_MODE"
                 map_color, map_condition = None, None
-                
+
             w_data = {
                 "km": int(km),
                 "time": target.strftime("%H:%M"),
@@ -848,8 +857,9 @@ class WeatherCorePro:
                 "t_surf": t_surf_local,
                 "frost_point": frost_pt,
                 "w_road_idx": w_road_val,
-				"visibility": vis_val,
+                "visibility": vis_val,
                 "weather_code": wcode_val,
+                "gravel_only_ice": gravel_only_val,
                 "winter_code": winter_code,
                 "map_color": map_color,
                 "map_condition": map_condition,
@@ -881,7 +891,7 @@ class WeatherCorePro:
                 "delta_terrain_bar": delta_terrain_bar,
                 "delta_grip_bar": 0.0,
                 "delta_thermal_bar": 0.0,
-		"delta_meteo_bar": 0.0,
+                "delta_meteo_bar": 0.0,
                 "notes": ["⚠️ Meteo non disponibile"],
                 "min_spread": 10.0,
             }
@@ -968,7 +978,7 @@ class WeatherCorePro:
             "delta_terrain_bar": delta_terrain_bar,
             "delta_grip_bar": delta_grip_bar,
             "delta_thermal_bar": delta_thermal_bar,
-	    "delta_meteo_bar": delta_meteo_bar,
+            "delta_meteo_bar": delta_meteo_bar,
             "notes": notes,
             "min_spread": round(min_dew_spread, 1),
             "has_ice_or_frost": has_ice_or_frost,
@@ -1223,6 +1233,22 @@ class WeatherVisualizerPro(WeatherCorePro):
                     f"Bagnato Stradale (W_road): {w['w_road_idx']:.2f} | Vento: {w['wind']} km/h<br>"
                     f"<small>{w['alarm_desc']}</small>"
                 )
+                if w.get("gravel_only_ice", False) and "is_gravel" in segment_df.columns:
+                    grp_id = (segment_df["is_gravel"] != segment_df["is_gravel"].shift()).cumsum()
+                    for _, sub_df in segment_df.groupby(grp_id):
+                        is_unpaved = bool(sub_df["is_gravel"].iloc[0])
+                        sub_color = "#e67e22" if is_unpaved else "#5bc0de"
+                        sub_cond = "🟠 GHIACCIO SU STERRATO" if is_unpaved else "💧 FREDDO / UMIDO (Asfalto regolare)"
+                        sub_weight = 8 if is_unpaved else 6
+                        folium.PolyLine(
+                            locations=list(zip(sub_df["lat"], sub_df["lon"])),
+                            color=sub_color,
+                            weight=sub_weight,
+                            opacity=0.9,
+                            tooltip=f"Km {int(km_start)}: {sub_cond} | Aria: {w['temp']}°C (Perc: {w['apparent_temp']}°C)",
+                            popup=folium.Popup(popup_html, max_width=320),
+                        ).add_to(weather_layer)
+                    continue
             else:
                 if w["conv_severity"] >= 5:
                     line_color, condition = "#800080", "⚡ SUPERCELLA / ESTREMO"
