@@ -19,6 +19,7 @@ class ModelConfig:
     w_road_crit_idx: float = 0.30
     soil_moisture_crit_0_1cm: float = 0.32
     soil_moisture_crit_1_3cm: float = 0.35
+    soil_waterlogging_crit: float = 0.38
 
     fog_visibility_m: float = 800.0
 
@@ -389,6 +390,7 @@ def prepare_icon2i_dataframe(
     surface_type: str = "asphalt",
     is_bridge: bool = False,
     is_shaded: bool = False,
+    is_gravel: bool = False,
 ) -> pd.DataFrame:
     df_norm = pd.DataFrame(index=hourly_df.index)
     df_norm["timestamp"] = pd.to_datetime(hourly_df["time"], utc=True)
@@ -458,6 +460,7 @@ def prepare_icon2i_dataframe(
     df_norm["surface_type"] = str(surface_type)
     df_norm["is_bridge_flag"] = bool(is_bridge)
     df_norm["is_shaded_flag"] = bool(is_shaded)
+    df_norm["is_gravel_flag"] = bool(is_gravel) or (str(surface_type).lower() == "gravel")
 
     return df_norm
 
