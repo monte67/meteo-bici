@@ -257,6 +257,7 @@ class WinterPhysicsEngine:
         thaw_mud = out["thaw_mud_risk_flag"].to_numpy(dtype=bool)
         is_bridge = out["is_bridge_flag"].to_numpy(dtype=bool)
         is_shaded = out["is_shaded_flag"].to_numpy(dtype=bool)
+        is_gravel = out["is_gravel_flag"].to_numpy(dtype=bool) if "is_gravel_flag" in out.columns else np.zeros(len(out), dtype=bool)
 
         cond_freezing_rain = np.isin(wcode, [56, 57, 66, 67]) | ((rain_mm > 0.1) & (t_air <= 0.5))
 
@@ -273,7 +274,16 @@ class WinterPhysicsEngine:
         cond_freezing_fog = fog_signal & (t_air <= 0.0)
         cond_dense_fog = fog_signal & (t_air > 0.0)
 
-        cond_black_ice = ((w_road >= self.cfg.w_road_crit_idx) | soil_sat) & (t_surf <= 0.0)
+        sm_0_1 = out["soil_moisture_0_1cm_m3m3"].to_numpy(dtype=np.float64)
+        sm_1_3 = out["soil_moisture_1_3cm_m3m3"].to_numpy(dtype=np.float64) if "soil_moisture_1_3cm_m3m3" in out.columns else sm_0_1
+        soil_waterlogged = (sm_0_1 >= self.cfg.soil_waterlogging_crit) | (sm_1_3 >= (self.cfg.soil_waterlogging_crit + 0.02))
+
+        cond_wet_black_ice = (w_road >= self.cfg.w_road_crit_idx) & (t_surf <= 0.0)
+        cond_seepage_ice = soil_waterlogged & (t_surf <= 0.0)
+        cond_gravel_ice = is_gravel & soil_sat & (t_surf <= 0.0)
+
+        cond_black_ice = cond_wet_black_ice | cond_seepage_ice | cond_gravel_ice
+        out["gravel_only_ice"] = cond_gravel_ice & ~(cond_wet_black_ice | cond_seepage_ice)
         cond_evap_freeze = evap_freeze & ((w_road >= self.cfg.w_road_crit_idx) | (rain_mm > 0.0))
 
         cond_frost = (
@@ -333,7 +343,21 @@ class WinterPhysicsEngine:
             if code == "FREEZING_RAIN":
                 messages[idx] = f"GELICIDIO: Pioggia sopraffusa con aria a {t_air[idx]:.1f}°C. Formazione immediata di ghiaccio vitreo."
             elif code == "BLACK_ICE":
-                messages[idx] = f"GHIACCIO NERO: Fondo bagnato (W_road={wr:.2f}) con suolo a {ts:.1f}°C. Rischio scivolamento elevato."
+                if wr >= self.cfg.w_road_crit_idx:
+                    messages[idx] = (
+                        f"GHIACCIO NERO DIFFUSO: Asfalto bagnato con suolo a {ts:.1f}°C. "
+                        "Rischio lastre invisibili su tutta la carreggiata: guida fluida senza pieghe o frenate brusche."
+                    )
+                elif bool(out["gravel_only_ice"].iloc[idx]):
+                    messages[idx] = (
+                        f"GHIACCIO NEI TRATTI STERRATI (Suolo a {ts:.1f}°C): "
+                        "Possibili solchi gelati e pozzanghere ghiacciate nei segmenti non asfaltati del settore (asfalto regolare)."
+                    )
+                else:
+                    messages[idx] = (
+                        f"GHIACCIO A BORDI STRADA E IN OMBRA: Terreno saturo d'acqua con asfalto a {ts:.1f}°C. "
+                        "Possibili rigagnoli gelati vicino a fossi, pareti rocciose e ponticelli."
+                    )
             elif code == "FREEZING_FOG":
                 messages[idx] = f"GALAVERNA: Nebbia sopraffusa (vis. {int(vis_m[idx])}m) con aria a {t_air[idx]:.1f}°C. Deposito ghiaccio su asfalto e occhiali."
             elif code == "EVAP_FREEZE":
