@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 import math
+import re
 import gpxpy
 import pandas as pd
 import numpy as np
@@ -818,7 +819,7 @@ class WeatherCorePro:
                 map_color, map_condition = None, None
 
             w_data = {
-                "km": int(km),
+                "km": round(float(km), 2),
                 "time": target.strftime("%H:%M"),
                 "model": used_model_name,
                 "cape_origin": cape_origin,
@@ -917,17 +918,6 @@ class WeatherCorePro:
         slick_corr = 0.10 if (min_dew_spread < 2.5 or max_hum > 92) else 0.0
         grip_correction = max(rain_corr, ice_corr, soil_corr, wet_mem_corr, slick_corr)
 
-        if ice_corr > 0:
-            notes.append("❄️ Ghiaccio o brina previsti: -0.15 bar per aumentare l'impronta a terra.")
-        if rain_corr > 0:
-            notes.append(f"🌧️ Pioggia prevista ({max_rain:.1f} mm): -0.15 bar per aderenza sul bagnato.")
-        if wet_mem_corr > 0:
-            notes.append(f"💧 Asfalto ancora umido da piogge recenti (W_road={max_w_road:.2f}): -0.10 bar.")
-        if soil_corr > 0:
-            notes.append("💩 Terreno saturo: -0.10 bar.")
-        if slick_corr > 0 and max(rain_corr, ice_corr, wet_mem_corr) == 0:
-            notes.append("💧 Umidità/rugiada elevata: -0.10 bar.")
-
         target_ant_ride = max(MIN_ABSOLUTE_PRESSURE_BAR, target_ant_base - grip_correction)
         target_post_ride = max(MIN_ABSOLUTE_PRESSURE_BAR, target_post_base - grip_correction)
 
@@ -959,11 +949,21 @@ class WeatherCorePro:
         delta_total_pct = round((delta_total_bar / REF_ROAD_PRESSURE_BAR) * 100.0, 1)
 
         if abs(delta_thermal_bar) >= 0.02:
-            verso = "in più" if delta_thermal_bar > 0 else "in meno"
             notes.append(
-                f"🌡️ Compensazione temperatura ({self.pump_temp_c:.0f}°C → {self.avg_ride_temp:.1f}°C): "
-                f"gonfia {abs(delta_thermal_bar):.2f} bar {verso} alla pompa."
+                f"🌡️ Compensazione termica ({self.pump_temp_c:.0f}°C → {self.avg_ride_temp:.1f}°C): "
+                f"{delta_thermal_bar:+.2f} bar"
             )
+
+        if ice_corr > 0:
+            notes.append(f"❄️ Correzione aderenza (ghiaccio o brina previsti): {-ice_corr:+.2f} bar")
+        elif rain_corr > 0:
+            notes.append(f"🌧️ Correzione aderenza (pioggia prevista, {max_rain:.1f} mm): {-rain_corr:+.2f} bar")
+        elif wet_mem_corr > 0:
+            notes.append(f"💧 Correzione aderenza (fondo umido recente, W_road={max_w_road:.2f}): {-wet_mem_corr:+.2f} bar")
+        elif soil_corr > 0:
+            notes.append(f"💩 Correzione aderenza (terreno saturo): {-soil_corr:+.2f} bar")
+        elif slick_corr > 0:
+            notes.append(f"💧 Correzione aderenza (umidità/rugiada elevata): {-slick_corr:+.2f} bar")
 
         return {
             "ride_temp": round(self.avg_ride_temp, 1),
@@ -1055,28 +1055,36 @@ class WeatherCorePro:
 
 
 class WeatherVisualizerPro(WeatherCorePro):
-    def _apply_right_hand_traffic_offset(self, df, offset_meters=8.0):
-        df_vis = df.copy()
-        lats = df_vis["lat"].values
-        lons = df_vis["lon"].values
-        new_lats = np.zeros(len(lats))
-        new_lons = np.zeros(len(lons))
-        meters_per_degree = 111320.0
+    @staticmethod
+    def _format_clean_headline(level_str: str, desc_str: str) -> str:
+        """Pulisce prefissi colore ridondanti e sigle tecniche per il banner principale."""
+        m = re.match(
+            r"^([^\w\s]+\s*)?(?:ROSSO|ARANCIONE|GIALLO|BLU|CIANO|VERDE)\s*\(([^)]+)\)$",
+            level_str.strip(),
+            flags=re.IGNORECASE,
+        )
+        if m:
+            emoji = (m.group(1) or "").strip()
+            inner = m.group(2).strip()
+            clean_level = f"{emoji} {inner}".strip()
+            plain_title = inner.lower()
+        else:
+            clean_level = level_str.strip()
+            plain_title = re.sub(r"^[^\w\s]+\s*", "", clean_level).strip().lower()
 
-        for i in range(len(lats)):
-            if i < len(lats) - 1:
-                lat1, lon1, lat2, lon2 = lats[i], lons[i], lats[i + 1], lons[i + 1]
-            else:
-                lat1, lon1, lat2, lon2 = lats[i - 1], lons[i - 1], lats[i], lons[i]
+        clean_desc = re.sub(r"\bTf\s*=\s*", "punto di brina ", desc_str.strip())
+        clean_desc = re.sub(r"\bTd\s*=\s*", "punto di rugiada ", clean_desc)
 
-            alpha = self._calculate_bearing(lat1, lon1, lat2, lon2)
-            perp_rad = math.radians((alpha + 90) % 360)
-            new_lats[i] = lat1 + (offset_meters / meters_per_degree) * math.cos(perp_rad)
-            new_lons[i] = lon1 + (offset_meters / (meters_per_degree * math.cos(math.radians(lat1)))) * math.sin(perp_rad)
+        if ":" in clean_desc:
+            head, rest = clean_desc.split(":", 1)
+            head_clean = head.strip()
+            if head_clean.lower() == plain_title:
+                return f"{clean_level} — {rest.strip()}"
+            if head_clean.isupper() and len(head_clean) > 3:
+                head_clean = head_clean.capitalize()
+            clean_desc = f"{head_clean}:{rest}"
 
-        df_vis["lat"] = new_lats
-        df_vis["lon"] = new_lons
-        return df_vis
+        return f"{clean_level} — {clean_desc}"
 
     def build_rider_briefing(self, phys):
         """Genera un briefing pratico in linguaggio chiaro per chi pedala."""
@@ -1103,7 +1111,7 @@ class WeatherVisualizerPro(WeatherCorePro):
                 banner_type = "warning"
             else:
                 banner_type = "info"
-            headline = f"{worst_therm['alarm_level']} — {worst_therm['alarm_desc']}"
+            headline = self._format_clean_headline(worst_therm["alarm_level"], worst_therm["alarm_desc"])
         else:
             if worst_conv["conv_severity"] >= 4 or worst_therm["alarm_severity"] >= 4:
                 banner_type = "error"
@@ -1111,10 +1119,8 @@ class WeatherVisualizerPro(WeatherCorePro):
                 banner_type = "warning"
             else:
                 banner_type = "success"
-            headline = (
-                f"{worst_conv['conv_level']} | {worst_therm['alarm_level']} — "
-                f"{worst_therm['alarm_desc']}"
-            )
+            therm_clean = self._format_clean_headline(worst_therm["alarm_level"], worst_therm["alarm_desc"])
+            headline = f"{worst_conv['conv_level']} | {therm_clean}"
 
         # Consiglio abbigliamento pratico
         min_app = phys["min_apparent"]
@@ -1179,7 +1185,37 @@ class WeatherVisualizerPro(WeatherCorePro):
             "wind_summary": wind_summary,
             "main_lens": main_lens,
         }
+        
+    @staticmethod
+    def _apply_right_hand_traffic_offset(df, offset_meters=8.0):
+        """Sposta leggermente la traccia sulla corsia di destra per distinguere andata e ritorno."""
+        if df.empty or len(df) < 2 or offset_meters == 0:
+            return df.copy()
 
+        out = df.copy()
+        lat_rad = np.radians(out["lat"].values)
+        m_per_deg_lat = 111320.0
+        m_per_deg_lon = 111320.0 * np.cos(lat_rad)
+
+        dlat = out["lat"].shift(-1) - out["lat"].shift(1)
+        dlon = out["lon"].shift(-1) - out["lon"].shift(1)
+        dlat.iloc[0] = out["lat"].iloc[1] - out["lat"].iloc[0]
+        dlon.iloc[0] = out["lon"].iloc[1] - out["lon"].iloc[0]
+        dlat.iloc[-1] = out["lat"].iloc[-1] - out["lat"].iloc[-2]
+        dlon.iloc[-1] = out["lon"].iloc[-1] - out["lon"].iloc[-2]
+
+        dx = dlon.values * m_per_deg_lon
+        dy = dlat.values * m_per_deg_lat
+        norm = np.hypot(dx, dy)
+        safe_norm = np.where(norm > 1e-6, norm, 1.0)
+
+        right_east_m = np.where(norm > 1e-6, (dy / safe_norm) * offset_meters, 0.0)
+        right_north_m = np.where(norm > 1e-6, (-dx / safe_norm) * offset_meters, 0.0)
+
+        out["lat"] = out["lat"].values + (right_north_m / m_per_deg_lat)
+        out["lon"] = out["lon"].values + (right_east_m / np.maximum(m_per_deg_lon, 1e-6))
+        return out
+        
     def generate_combined_map(self, exposure_level=3):
         # 1 = Riparato (soglia più alta -> filtra brezze) | 5 = Esposto (soglia più bassa -> segnala anche venti moderati)
         scale_factor = 1.0 - (exposure_level - 3) * 0.15
@@ -1225,7 +1261,7 @@ class WeatherVisualizerPro(WeatherCorePro):
                 if w["alarm_severity"] <= 1 and w["winter_code"] == "SAFE":
                     line_weight = 6
                 popup_html = (
-                    f"<b>Tratto {int(km_start)} - {int(km_end)} km ({w['time']})</b><br>"
+                    f"<b>Tratto {km_start:.1f} - {km_end:.1f} km ({w['time']})</b><br>"
                     f"Modello: {w['model']} | Fondo: {w.get('surface_type', 'asphalt')}<br>"
                     f"<b>{condition}</b><br>"
                     f"Aria: {w['temp']}°C (Percepita: {w['apparent_temp']}°C)<br>"
@@ -1245,7 +1281,7 @@ class WeatherVisualizerPro(WeatherCorePro):
                             color=sub_color,
                             weight=sub_weight,
                             opacity=0.9,
-                            tooltip=f"Km {int(km_start)}: {sub_cond} | Aria: {w['temp']}°C (Perc: {w['apparent_temp']}°C)",
+                            tooltip=f"Km {km_start:.1f}: {sub_cond} | Aria: {w['temp']}°C (Perc: {w['apparent_temp']}°C)",
                             popup=folium.Popup(popup_html, max_width=320),
                         ).add_to(weather_layer)
                     continue
@@ -1271,7 +1307,7 @@ class WeatherVisualizerPro(WeatherCorePro):
                     line_weight = 6
 
                 popup_html = (
-                    f"<b>Tratto {int(km_start)} - {int(km_end)} km ({w['time']})</b><br>"
+                    f"<b>Tratto {km_start:.1f} - {km_end:.1f} km ({w['time']})</b><br>"
                     f"Modello: {w['model']}<br>"
                     f"Aria: {w['temp']}°C (Perc: {w['apparent_temp']}°C)<br>"
                     f"Vento: {w['wind']} km/h"
@@ -1282,7 +1318,7 @@ class WeatherVisualizerPro(WeatherCorePro):
                 color=line_color,
                 weight=line_weight,
                 opacity=0.9,
-                tooltip=f"Km {int(km_start)}: {condition} | Aria: {w['temp']}°C (Perc: {w['apparent_temp']}°C)",
+                tooltip=f"Km {km_start:.1f}: {condition} | Aria: {w['temp']}°C (Perc: {w['apparent_temp']}°C)",
                 popup=folium.Popup(popup_html, max_width=320),
             ).add_to(weather_layer)
 
@@ -1349,7 +1385,7 @@ class WeatherVisualizerPro(WeatherCorePro):
                     f"{gust_line}"
                     f"{tipo_frontale}: {abs(impatto_frontale):.1f} km/h<br>"
                     f"Forza Laterale ({direzione_laterale}): {abs(impatto_laterale):.1f} km/h<br>"
-                    f"<small><i>Esposizione: {exposure_level}/5</i></small>"
+                    f"<small><i>Soglia vento: {exposure_level}/5</i></small>"
                 )
 
                 icon_html = f"""
