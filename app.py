@@ -10,12 +10,12 @@ from weather_core import (
 )
 
 st.set_page_config(
-    page_title="Meteo & Fondo Bici",
+    page_title="Meteo e Fondo Bici",
     page_icon="🚴",
     layout="wide",
 )
 
-st.title("🚴 Analisi Meteo, Fondo & Gomme")
+st.title("🚴 Analisi Meteo, Fondo e Gomme")
 st.caption("Previsione microclimatica ad alta risoluzione (ICON-2I 2.2 km) lungo la tua traccia GPX.")
 
 
@@ -64,31 +64,64 @@ with st.sidebar:
         help="Temperatura dell'ambiente (casa/garage) in cui controlli la pressione prima di uscire.",
     )
 
-    esposizione = st.select_slider(
-        "Esposizione al vento del percorso",
+    soglia_labels = {
+        1: "1 · Soglia bassa (Segnala facilmente)",
+        2: "2 · Soglia medio-bassa",
+        3: "3 · Soglia media (Standard)",
+        4: "4 · Soglia medio-alta",
+        5: "5 · Soglia elevata (Solo vento forte)",
+    }
+
+    soglia_vento = st.select_slider(
+        "Soglia allarme vento",
         options=[1, 2, 3, 4, 5],
         value=3,
-        format_func=lambda x: {
-            1: "1 · Boschi/Riparato",
-            2: "2 · Collina",
-            3: "3 · Misto",
-            4: "4 · Pianura aperta",
-            5: "5 · Argini/Costa",
-        }[x],
+        format_func=lambda x: soglia_labels[x],
+        help=(
+            "Imposta l'asticella di intensità del vento oltre la quale far scattare gli allarmi e i vettori sulla mappa.\n\n"
+            "• **1–2 · Soglia bassa (segnala facilmente):** consigliata in **luoghi per natura poco ventosi o calmi** "
+            "(es. Pianura Padana), dove anche un vento moderato rappresenta una condizione straordinaria da segnalare "
+            "e una soglia elevata non scatterebbe quasi mai.\n\n"
+            "• **3 · Soglia media:** taratura bilanciata.\n\n"
+            "• **4–5 · Soglia elevata (segnala solo vento forte):** consigliata sulla **costa o in luoghi per natura ventosi**, "
+            "dove una brezza tesa è la normalità e una soglia bassa trasformerebbe l'intera mappa in un allarme continuo."
+        ),
     )
 
-    analizza_btn = st.button("🚀 Analizza Percorso", type="primary", use_container_width=True)
+    analizza_btn = st.button(
+        "🚀 Analizza Percorso",
+        type="primary",
+        use_container_width=True,
+        help="Avvia l'analisi del percorso o forza un nuovo aggiornamento da OpenStreetMap e ICON-2I.",
+    )
 
 # --- CONTENUTO PRINCIPALE ---
 if uploaded_gpx is None:
+    st.session_state["ready"] = False
+    st.session_state["loaded_gpx_id"] = None
     st.info("👈 Carica un file **.GPX** nella barra laterale per iniziare l'analisi del percorso.")
     st.stop()
 
 gpx_bytes = uploaded_gpx.getvalue()
+gpx_id = f"{uploaded_gpx.name}_{len(gpx_bytes)}"
 
-if analizza_btn or "active_gpx_name" not in st.session_state or st.session_state["active_gpx_name"] != uploaded_gpx.name:
-    st.session_state["active_gpx_name"] = uploaded_gpx.name
+# Se viene caricato un nuovo file GPX, resta in attesa finché non viene premuto il pulsante
+if st.session_state.get("loaded_gpx_id") != gpx_id:
+    st.session_state["loaded_gpx_id"] = gpx_id
+    st.session_state["ready"] = False
+
+# Se l'utente preme il pulsante, svuota la cache per forzare dati aggiornati e avvia l'analisi
+if analizza_btn:
+    run_terrain_analysis.clear()
+    run_weather_analysis.clear()
     st.session_state["ready"] = True
+
+if not st.session_state.get("ready"):
+    st.info(
+        f"📂 Traccia **{uploaded_gpx.name}** caricata. Imposta data, ora e parametri nella barra laterale, "
+        "poi premi **🚀 Analizza Percorso** per avviare il calcolo."
+    )
+    st.stop()
 
 if st.session_state.get("ready"):
     with st.spinner("Analisi fondo stradale (OpenStreetMap) e previsione 4D (ICON-2I 2.2 km)..."):
@@ -103,6 +136,16 @@ if st.session_state.get("ready"):
             st.error(f"Errore durante l'elaborazione dei dati meteo/GPX: {exc}")
             st.stop()
 
+    osm_ok = getattr(plugin.parent, "overpass_ok", True)
+
+    # Avviso esplicito se i server OpenStreetMap non hanno restituito dati
+    if not osm_ok:
+        st.warning(
+            "⚠️ **Server cartografici OpenStreetMap temporaneamente non disponibili:** il rilevamento automatico dello sterrato "
+            "non è riuscito (il fondo viene mostrato come asfalto neutro). Le previsioni meteo e la compensazione termica restano attive; "
+            "premi **Analizza Percorso** nella barra laterale per riprovare."
+        )
+
     # Aggiorna la temperatura di gonfiaggio in tempo reale senza rifare chiamate API
     plugin.pump_temp_c = float(temp_casa)
     phys = plugin.calculate_physics()
@@ -113,58 +156,90 @@ if st.session_state.get("ready"):
     banner_fn = getattr(st, briefing["banner_type"], st.info)
     banner_fn(briefing["headline"])
 
-    # 2. SCHEDE SINTETICHE PER CHI PEDALA
+    # 2. SCHEDE SINTETICHE PER CHI PEDALA (zero freccette ↑)
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric(
-        "Percorso & Dislivello",
-        f"{stats['total_km']:.1f} km · {stats['elev_gain_m']} m+",
-        delta=f"{stats['pct_gravel']:.0f}% sterrato" if stats["pct_gravel"] > 0 else "100% asfalto",
-        delta_color="off",
-    )
-    m2.metric(
-        "Aria / Percepita Min",
-        f"{phys['ride_temp']:.1f}°C",
-        delta=f"Min in sella: {phys['min_apparent']:.1f}°C",
-        delta_color="off",
-    )
-    m3.metric(
-        "Pressione (Meteo / Totale)",
-        f"{phys['delta_meteo_bar']:+.2f} bar meteo",
-        delta=f"Tot. con fondo: {phys['delta_total_bar']:+.2f} bar ({phys['delta_total_pct']:+.0f}%)",
-        delta_color="off",
-    )
+
+    with m1:
+        with st.container(border=True):
+            st.metric(
+                "Percorso & Dislivello",
+                f"{stats['total_km']:.1f} km · {stats['elev_gain_m']} m+",
+            )
+            if not osm_ok:
+                st.caption("Fondo: N/D (OSM offline)")
+            elif stats["pct_gravel"] > 0:
+                st.caption(f"Fondo: {stats['pct_gravel']:.0f}% sterrato")
+            else:
+                st.caption("Fondo: 100% asfalto")
+
+    with m2:
+        with st.container(border=True):
+            st.metric(
+                "Aria Media in Uscita",
+                f"{phys['ride_temp']:.1f}°C",
+            )
+            st.caption(f"Percepita min: {phys['min_apparent']:.1f}°C")
+
+    with m3:
+        with st.container(border=True):
+            st.metric(
+                "Correzione Pressione",
+                f"{phys['delta_meteo_bar']:+.2f} bar",
+            )
+            if osm_ok:
+                st.caption(f"Con fondo: {phys['delta_total_bar']:+.2f} bar ({phys['delta_total_pct']:+.0f}%)")
+            else:
+                st.caption("Solo meteo (fondo N/D)")
+
     lens_parts = briefing["main_lens"].split(" (", 1)
     lens_title = lens_parts[0]
     lens_sub = lens_parts[1].rstrip(")") if len(lens_parts) > 1 else "Standard"
-    m4.metric(
-        "Lenti Consigliate",
-        lens_title,
-        delta=lens_sub,
-        delta_color="off",
-    )
+    with m4:
+        with st.container(border=True):
+            st.metric(
+                "Lenti Consigliate",
+                lens_title,
+            )
+            st.caption(f"Tinta: {lens_sub}")
 
     # 3. BRIEFING PRATICO (ABBIGLIAMENTO, FONDO, VENTO)
     b1, b2, b3 = st.columns(3)
     with b1:
-        st.markdown("**🧥 Come vestirsi**")
-        st.write(briefing["clothing"])
+        with st.container(border=True):
+            st.markdown("**🧥 Come vestirsi**")
+            st.write(briefing["clothing"])
     with b2:
-        st.markdown("**🛞 Aderenza & Pressioni**")
-        st.write(briefing["grip_summary"])
-        for n in phys["notes"]:
-            st.caption(n)
+        with st.container(border=True):
+            st.markdown("**🛞 Aderenza & Pressioni**")
+            st.write(briefing["grip_summary"])
+            for n in phys["notes"]:
+                st.caption(n)
+            st.caption(
+                "ℹ️ *Beta: i Δ bar sono riferiti a un assetto standard (~70 kg, 44 mm tubeless, rif. asfalto 2.30 bar). "
+                "Sommali o sottraili alla tua pressione abituale.*"
+            )
     with b3:
-        st.markdown("**💨 Vento & Raffiche**")
-        st.write(briefing["wind_summary"])
+        with st.container(border=True):
+            st.markdown("**💨 Vento & Raffiche**")
+            st.write(briefing["wind_summary"])
 
     # 4. MAPPA INTERATTIVA FOLIUM
     st.subheader("🗺️ Mappa Interattiva Fondo & Vento")
-    st.caption("Clicca su un tratto del percorso per leggere temperatura del suolo, punto di brina e bagnato stradale. Fai zoom per esplodere i vettori vento.")
-    mappa = plugin.generate_combined_map(exposure_level=esposizione)
-    st_folium(mappa, use_container_width=True, height=540, returned_objects=[])
+    st.caption(
+        "Clicca su un tratto del percorso per leggere temperatura del suolo, punto di brina/rugiada e bagnato stradale. "
+        "Fai zoom per esplodere i vettori vento."
+    )
+    mappa = plugin.generate_combined_map(exposure_level=soglia_vento)
+    st_folium(
+        mappa,
+        key=f"map_{uploaded_gpx.name}_{soglia_vento}",
+        use_container_width=True,
+        height=540,
+        returned_objects=[],
+    )
 
     # 5. SEZIONE AVANZATA NASCOSTA PER I PIÙ ESPERTI
-    with st.expander("🔬 Telemetria Fisica Completa (Checkpoint ICON-2I, Punto di Brina, Nubi L/M/H, Pressioni Gravel)"):
+    with st.expander("🔬 Telemetria Fisica Completa (Checkpoint ICON-2I, Punto di Brina/Rugiada, Nubi L/M/H, Pressioni Gravel)"):
         st.markdown(
             f"**Riferimento assoluto gravel tubeless 44–45 mm alla pompa ({temp_casa}°C):** "
             f"`ANT {phys['pump_ant']} bar` | `POST {phys['pump_post']} bar` "
@@ -181,7 +256,7 @@ if st.session_state.get("ready"):
                 "Aria (°C)": w["temp"],
                 "Percepita (°C)": w["apparent_temp"],
                 "Suolo (°C)": w["t_surf"],
-                "Brina Tf (°C)": w["frost_point"],
+                "Rugiada / Brina (°C)": w["frost_point"],
                 "W_road": w["w_road_idx"],
                 "Soil": round(w["soil"], 3),
                 "Vento / Raff. (km/h)": f"{w['wind']:.0f} / {w.get('wind_gusts', w['wind']):.0f}",
