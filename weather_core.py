@@ -818,6 +818,7 @@ class WeatherCorePro:
             elevation_api = self._safe_get(data_list_base[i].get("elevation", 0))
             delta_h = elevation_gpx - elevation_api
             temp_reale_aria = temp_api - (delta_h / 1000.0) * 6.5
+            dew_reale = min(dew - (delta_h / 1000.0) * 2.0, temp_reale_aria)
 
             idx_speed = (self.df["cum_dist_km"] - km).abs().argsort()[:1].values[0]
             current_speed = float(self.df.iloc[idx_speed]["instant_speed_kmh"])
@@ -841,6 +842,7 @@ class WeatherCorePro:
 
                 therm_level, therm_severity, therm_desc = map_winter_to_core_alarm(w_winter)
                 temp_reale_aria = float(w_winter["temp_2m_c"])
+                dew_reale = min(dew_reale, temp_reale_aria)
                 apparent_ciclista = round(float(w_winter["wind_chill_bike_c"]), 1)
                 t_surf_local = round(float(w_winter["t_surf_local_c"]), 1)
                 frost_pt = round(float(w_winter["frost_point_c"]), 1)
@@ -854,7 +856,7 @@ class WeatherCorePro:
                 apparent_ciclista = self._calculate_apparent_temp(temp_reale_aria, hum, wind, current_speed)
                 therm_level, therm_severity, therm_desc = self._get_thermal_alarm(temp_reale_aria, apparent_ciclista, wind, solar_rad)
                 t_surf_local = round(temp_reale_aria, 1)
-                frost_pt = round(dew, 1)
+                frost_pt = round(dew_reale, 1)
                 w_road_val = 0.0
                 vis_val = int(self._fetch_var_base(w_row_base, "visibility", used_models) or 10000)
                 wcode_val = int(self._fetch_var_base(w_row_base, "weather_code", used_models))
@@ -877,7 +879,7 @@ class WeatherCorePro:
                 "wind_gusts": max(wind, wind_gusts),
                 "wind_dir": wind_dir,
                 "soil": soil,
-                "dew": dew,
+                "dew": round(dew_reale, 1),
                 "hum": hum,
                 "uv": uv,
                 "solar_rad": solar_rad,
