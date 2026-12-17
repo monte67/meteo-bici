@@ -41,15 +41,18 @@ WINTER_REGIME_THRESHOLD_C = 14.0
 
 class RaceEngineerAnalyzer:
     def __init__(self, gpx_source):
-        if isinstance(gpx_source, bytes):
-            self.gpx = gpxpy.parse(gpx_source.decode("utf-8", errors="replace"))
-        elif hasattr(gpx_source, "getvalue"):
-            self.gpx = gpxpy.parse(gpx_source.getvalue().decode("utf-8", errors="replace"))
-        elif isinstance(gpx_source, str) and ("<gpx" in gpx_source or "<?xml" in gpx_source):
-            self.gpx = gpxpy.parse(gpx_source)
-        else:
-            with open(gpx_source, "r", encoding="utf-8", errors="replace") as f:
-                self.gpx = gpxpy.parse(f)
+        try:
+            if isinstance(gpx_source, bytes):
+                self.gpx = gpxpy.parse(gpx_source.decode("utf-8", errors="replace"))
+            elif hasattr(gpx_source, "getvalue"):
+                self.gpx = gpxpy.parse(gpx_source.getvalue().decode("utf-8", errors="replace"))
+            elif isinstance(gpx_source, str) and ("<gpx" in gpx_source or "<?xml" in gpx_source):
+                self.gpx = gpxpy.parse(gpx_source)
+            else:
+                with open(gpx_source, "r", encoding="utf-8", errors="replace") as f:
+                    self.gpx = gpxpy.parse(f)
+        except Exception as exc:
+            raise ValueError("Il file caricato non è un GPX valido o risulta danneggiato.") from exc
 
         self.df = self._parse_gpx()
         total_dist = self.df["dist_m"].sum() / 1000 if "dist_m" in self.df.columns else 0.0
@@ -79,14 +82,29 @@ class RaceEngineerAnalyzer:
         for track in self.gpx.tracks:
             for segment in track.segments:
                 for point in segment.points:
+                    if point.latitude is None or point.longitude is None:
+                        continue
                     points.append({
                         "lat": point.latitude,
                         "lon": point.longitude,
                         "ele": point.elevation if point.elevation is not None else 0.0,
                     })
+
+        if not points:
+            for route in self.gpx.routes:
+                for point in route.points:
+                    if point.latitude is None or point.longitude is None:
+                        continue
+                    points.append({
+                        "lat": point.latitude,
+                        "lon": point.longitude,
+                        "ele": point.elevation if point.elevation is not None else 0.0,
+                    })
+
+        if len(points) < 2:
+            raise ValueError("Il file GPX non contiene una traccia o rotta valida (servono almeno 2 punti).")
+
         df = pd.DataFrame(points)
-        if df.empty:
-            return df
 
         def haversine_vectorized(lat1, lon1, lat2, lon2):
             r = 6371000.0
@@ -101,6 +119,9 @@ class RaceEngineerAnalyzer:
             df["lat"].values[1:], df["lon"].values[1:]
         )
         df["dist_m"] = np.concatenate([[0.0], dists])
+        if float(df["dist_m"].sum()) <= 0.0:
+            raise ValueError("Il file GPX ha lunghezza nulla (tutti i punti coincidono).")
+
         df["cum_dist_km"] = df["dist_m"].cumsum() / 1000.0
 
         df["ele_smooth"] = df["ele"].rolling(window=5, center=True).mean().fillna(df["ele"])
@@ -405,6 +426,7 @@ class WeatherCorePro:
         self.df = parent_analyzer.df.copy()
         self.base_pressure = pressure_data
         self.weather_checkpoints = []
+        self.missing_temp_checkpoints = []
         self.avg_ride_temp = 15.0
         self.ride_datetime = None
         self.pump_temp_c = 20.0
@@ -433,7 +455,7 @@ class WeatherCorePro:
             pass
         return float(val)
 
-    def _fetch_var_base(self, row, base_var, used_models=None):
+    def _fetch_var_base(self, row, base_var, used_models=None, default=0.0):
         priority_chain = [
             ("_italia_meteo_arpae_icon_2i", "ICON-2I"),
             ("_icon_d2", "ICON-D2"),
@@ -442,11 +464,24 @@ class WeatherCorePro:
         ]
         for suffix, label in priority_chain:
             val = row.get(f"{base_var}{suffix}")
-            if pd.notna(val) and val is not None:
-                if used_models is not None:
-                    used_models.add(label)
-                return float(val)
-        return 0.0
+            if val is None:
+                continue
+            try:
+                if pd.isna(val):
+                    continue
+                fval = float(val)
+                if not math.isfinite(fval):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if used_models is not None:
+                used_models.add(label)
+            return fval
+        return default
+
+    def _fetch_temp_c(self, row, used_models=None):
+        """Recupera temperature_2m restituendo None se assente su tutti i modelli (evita falsi 0.0°C)."""
+        return self._fetch_var_base(row, "temperature_2m", used_models, default=None)
 
     def _fetch_strict_conv(self, row, base_var):
         priority_chain = [
@@ -614,6 +649,7 @@ class WeatherCorePro:
             checkpoints.append(checkpoints_raw[-1])
 
         self.weather_checkpoints = []
+        self.missing_temp_checkpoints = []
         temps = []
         lats, lons, target_datetimes, elevations_gpx, checkpoint_kms = [], [], [], [], []
         checkpoint_surfaces, checkpoint_bearings, checkpoint_has_gravel = [], [], []
@@ -645,7 +681,8 @@ class WeatherCorePro:
             checkpoint_bearings.append(b_deg)
 
         min_date = (min(target_datetimes) - timedelta(days=1)).strftime("%Y-%m-%d")
-        max_date = max(target_datetimes).strftime("%Y-%m-%d")
+        max_target_rounded = (pd.Timestamp(max(target_datetimes)) + pd.Timedelta(minutes=30)).floor("h")
+        max_date = max_target_rounded.strftime("%Y-%m-%d")
         lats_str, lons_str = ",".join(map(str, lats)), ",".join(map(str, lons))
         url = "https://api.open-meteo.com/v1/forecast"
 
@@ -722,13 +759,19 @@ class WeatherCorePro:
             hourly_base = pd.DataFrame(data_list_base[i]["hourly"])
             hourly_base["time"] = pd.to_datetime(hourly_base["time"])
 
-            target_nearest = pd.to_datetime(target.strftime("%Y-%m-%dT%H:00"))
-            nearest_pos = int((hourly_base["time"] - target_nearest).abs().argsort().iloc[0])
+            target_nearest = (pd.Timestamp(target) + pd.Timedelta(minutes=30)).floor("h")
+            nearest_pos = int((hourly_base["time"] - target_nearest).abs().argmin())
             w_row_base = hourly_base.iloc[nearest_pos]
 
             used_models = set()
-            temp_api = self._fetch_var_base(w_row_base, "temperature_2m", used_models)
-            apparent_temp_api = self._fetch_var_base(w_row_base, "apparent_temperature", used_models)
+            temp_api = self._fetch_temp_c(w_row_base, used_models)
+            if temp_api is None:
+                self.missing_temp_checkpoints.append(round(float(km), 1))
+                continue
+
+            apparent_temp_api = self._fetch_var_base(
+                w_row_base, "apparent_temperature", used_models, default=temp_api
+            )
             rain = self._fetch_var_base(w_row_base, "precipitation", used_models)
             wind = self._fetch_var_base(w_row_base, "wind_speed_10m", used_models)
             wind_gusts = self._fetch_var_base(w_row_base, "wind_gusts_10m", used_models)
@@ -760,7 +803,8 @@ class WeatherCorePro:
             if i < len(data_list_conv):
                 hourly_conv = pd.DataFrame(data_list_conv[i]["hourly"])
                 hourly_conv["time"] = pd.to_datetime(hourly_conv["time"])
-                w_row_conv = hourly_conv.iloc[(hourly_conv["time"] - target_nearest).abs().argsort()[:1]].iloc[0]
+                conv_pos = int((hourly_conv["time"] - target_nearest).abs().argmin())
+                w_row_conv = hourly_conv.iloc[conv_pos]
 
                 cape, m_cape = self._fetch_strict_conv(w_row_conv, "cape")
                 cin_raw, m_cin = self._fetch_strict_conv(w_row_conv, "convective_inhibition")
@@ -867,6 +911,12 @@ class WeatherCorePro:
             }
             self.weather_checkpoints.append(w_data)
             temps.append(w_data["temp"])
+            
+        if not self.weather_checkpoints:
+            raise ValueError(
+                "Dati di temperatura non disponibili per il percorso e la data selezionati "
+                "(possibile copertura assente o coordinate fuori griglia)."
+            )
 
         if temps:
             self.avg_ride_temp = sum(temps) / len(temps)
