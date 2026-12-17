@@ -83,6 +83,7 @@ class WinterPhysicsEngine:
         e_hpa = np.maximum(e_hpa, 1e-6)
         ln_ratio = np.log(e_hpa / 6.1078)
         frost_point = (265.5 * ln_ratio) / (21.8745584 - ln_ratio)
+        frost_point = np.where(t_dew < 0.0, frost_point, t_dew)
 
         rad_factor = np.where(
             ~is_day,
@@ -224,7 +225,10 @@ class WinterPhysicsEngine:
 
         w_road = out["w_road_idx"].to_numpy(dtype=np.float64)
         soil_sat = out["soil_saturated_flag"].to_numpy(dtype=bool)
-        is_gravel = (surface_norm == "gravel").to_numpy(dtype=bool)
+        if "is_gravel_flag" in out.columns:
+            is_gravel = out["is_gravel_flag"].fillna(False).to_numpy(dtype=bool) | (surface_norm == "gravel").to_numpy(dtype=bool)
+        else:
+            is_gravel = (surface_norm == "gravel").to_numpy(dtype=bool)
 
         thaw_mud_risk = (
             is_gravel &
@@ -426,13 +430,49 @@ def prepare_icon2i_dataframe(
         df_norm["model_source"] = pd.Series("icon_2i_or_fallback", index=hourly_df.index, dtype="string")
 
     sw_rad = _pick_model_series(hourly_df, "shortwave_radiation", default_val=0.0)
-    effective_lapse = np.where((elevation_delta_m < 0) & (sw_rad < 50.0), 0.0, 6.5)
+    is_inversion = (elevation_delta_m < 0) & (sw_rad < 50.0)
+    effective_lapse = np.where(is_inversion, 0.0, 6.5)
+    dew_lapse = np.where(is_inversion, 0.0, 2.0)
+
     lapse_corr_c = (elevation_delta_m / 1000.0) * effective_lapse
+    dew_lapse_corr_c = (elevation_delta_m / 1000.0) * dew_lapse
 
     t_air = _pick_model_series(hourly_df, "temperature_2m") - lapse_corr_c
-    t_dew = _pick_model_series(hourly_df, "dew_point_2m") - lapse_corr_c
-    t_wb = _pick_model_series(hourly_df, "wet_bulb_temperature_2m") - lapse_corr_c
-    t_wb = t_wb.fillna(t_air - (t_air - t_dew) / 3.0)
+    t_dew = pd.Series(
+        np.minimum(_pick_model_series(hourly_df, "dew_point_2m") - dew_lapse_corr_c, t_air),
+        index=hourly_df.index,
+        dtype=np.float64,
+    )
+
+    rh_raw = _pick_model_series(hourly_df, "relative_humidity_2m", default_val=75.0)
+    vpd_raw = _pick_model_series(hourly_df, "vapour_pressure_deficit", default_val=0.2)
+
+    es_t = np.exp((17.27 * t_air) / (t_air + 237.3))
+    es_td = np.exp((17.27 * t_dew) / (t_dew + 237.3))
+    rh_adj = pd.Series(
+        np.clip(100.0 * es_td / np.maximum(es_t, 1e-6), 0.0, 100.0),
+        index=hourly_df.index,
+        dtype=np.float64,
+    ).fillna(rh_raw)
+    vpd_adj = pd.Series(
+        np.maximum(0.0, (6.1078 * (es_t - es_td)) / 10.0),
+        index=hourly_df.index,
+        dtype=np.float64,
+    ).fillna(vpd_raw)
+
+    # Bulbo umido (Stull 2011) coerente con T e RH corrette, vincolato a Td <= Twb <= T
+    t_wb_stull = (
+        t_air * np.arctan(0.151977 * np.sqrt(rh_adj + 8.313659))
+        + np.arctan(t_air + rh_adj)
+        - np.arctan(rh_adj - 1.676331)
+        + 0.00391838 * (rh_adj ** 1.5) * np.arctan(0.023101 * rh_adj)
+        - 4.686035
+    )
+    t_wb = pd.Series(
+        np.where(t_dew.notna(), np.maximum(np.minimum(t_wb_stull, t_air), t_dew), np.minimum(t_wb_stull, t_air)),
+        index=hourly_df.index,
+        dtype=np.float64,
+    ).fillna(t_air - (t_air - t_dew) / 3.0)
 
     t_soil0 = _pick_model_series(hourly_df, "soil_temperature_0cm")
     t_soil0 = t_soil0.fillna(_pick_model_series(hourly_df, "surface_temperature")) - lapse_corr_c
@@ -452,14 +492,21 @@ def prepare_icon2i_dataframe(
     gusts_ms = _pick_model_series(hourly_df, "wind_gusts_10m", default_val=0.0) / 3.6
     wind_dir = _pick_model_series(hourly_df, "wind_direction_10m", default_val=0.0)
 
-    rain_mm = _pick_model_series(hourly_df, "rain")
-    rain_mm = rain_mm.fillna(_pick_model_series(hourly_df, "precipitation", default_val=0.0))
+    snowfall_cm = _pick_model_series(hourly_df, "snowfall", default_val=0.0)
+    rain_raw = _pick_model_series(hourly_df, "rain")
+    precip_raw = _pick_model_series(hourly_df, "precipitation", default_val=0.0)
+    rain_fallback = pd.Series(
+        np.where(snowfall_cm > 0.0, 0.0, precip_raw),
+        index=hourly_df.index,
+        dtype=np.float64,
+    )
+    rain_mm = rain_raw.fillna(rain_fallback)
 
     df_norm["is_day_flag"] = _pick_model_series(hourly_df, "is_day", default_val=1.0).astype(bool)
     df_norm["temp_2m_c"] = t_air
     df_norm["dew_point_2m_c"] = t_dew
     df_norm["wet_bulb_2m_c"] = t_wb
-    df_norm["relative_humidity_pct"] = _pick_model_series(hourly_df, "relative_humidity_2m", default_val=75.0)
+    df_norm["relative_humidity_pct"] = rh_adj
     df_norm["soil_temp_0cm_c"] = t_soil0
     df_norm["soil_temp_6cm_c"] = t_soil6
     df_norm["soil_moisture_0_1cm_m3m3"] = sm_0_1
@@ -472,12 +519,12 @@ def prepare_icon2i_dataframe(
     df_norm["wind_direction_10m_deg"] = wind_dir
     df_norm["wind_gusts_10m_ms"] = gusts_ms
     df_norm["rain_mm"] = rain_mm
-    df_norm["snowfall_cm"] = _pick_model_series(hourly_df, "snowfall", default_val=0.0)
+    df_norm["snowfall_cm"] = snowfall_cm
     df_norm["snow_depth_m"] = _pick_model_series(hourly_df, "snow_depth", default_val=0.0)
     df_norm["visibility_m"] = _pick_model_series(hourly_df, "visibility", default_val=10000.0)
     df_norm["weather_code"] = _pick_model_series(hourly_df, "weather_code", default_val=0.0).astype(np.int32)
     df_norm["evapotranspiration_mm"] = _pick_model_series(hourly_df, "evapotranspiration", default_val=0.0)
-    df_norm["vpd_kpa"] = _pick_model_series(hourly_df, "vapour_pressure_deficit", default_val=0.2)
+    df_norm["vpd_kpa"] = vpd_adj
 
     df_norm["track_bearing_deg"] = float(track_bearing_deg)
     df_norm["instant_speed_kmh"] = float(instant_speed_kmh)
