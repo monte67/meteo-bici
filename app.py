@@ -19,19 +19,32 @@ st.title("🚴 Analisi Meteo, Fondo e Gomme")
 st.caption("Previsione microclimatica ad alta risoluzione (ICON-2I 2.2 km) lungo la tua traccia GPX.")
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+class OverpassUnavailableError(RuntimeError):
+    pass
+
+
+@st.cache_data(ttl=3600, max_entries=25, show_spinner=False)
 def run_terrain_analysis(gpx_bytes: bytes):
     analyzer = RaceEngineerAnalyzer(gpx_bytes)
     analyzer.analyze_data()
+    if not analyzer.overpass_ok:
+        raise OverpassUnavailableError("OpenStreetMap Overpass non disponibile.")
     calc = RaceEngineerCalculator(analyzer.terrain_summary)
     calc.calculate()
     return analyzer, calc.recommendation
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def run_weather_analysis(gpx_bytes: bytes, date_str: str, time_str: str, avg_speed_kmh: float):
-    analyzer, rec = run_terrain_analysis(gpx_bytes)
-    plugin = WeatherVisualizerPro(analyzer, rec)
+@st.cache_data(ttl=1800, max_entries=25, show_spinner=False)
+def run_weather_analysis(
+    gpx_bytes: bytes,
+    date_str: str,
+    time_str: str,
+    avg_speed_kmh: float,
+    osm_ok: bool,
+    _analyzer,
+    _rec,
+):
+    plugin = WeatherVisualizerPro(_analyzer, _rec)
     plugin.setup_parameters(date_str, time_str, pump_temp=19.0, avg_speed_kmh=avg_speed_kmh)
     plugin.analyze_4d_weather()
     return plugin
@@ -92,13 +105,15 @@ with st.sidebar:
         "🚀 Analizza Percorso",
         type="primary",
         use_container_width=True,
-        help="Avvia l'analisi del percorso o forza un nuovo aggiornamento da OpenStreetMap e ICON-2I.",
+        help="Avvia l'analisi del percorso. I risultati restano in cache; se OpenStreetMap era offline, riprova automaticamente.",
     )
 
 # --- CONTENUTO PRINCIPALE ---
 if uploaded_gpx is None:
     st.session_state["ready"] = False
     st.session_state["loaded_gpx_id"] = None
+    st.session_state.pop("osm_fallback_gpx_id", None)
+    st.session_state.pop("osm_fallback_data", None)
     st.info("👈 Carica un file **.GPX** nella barra laterale per iniziare l'analisi del percorso.")
     st.stop()
 
@@ -109,11 +124,13 @@ gpx_id = f"{uploaded_gpx.name}_{len(gpx_bytes)}"
 if st.session_state.get("loaded_gpx_id") != gpx_id:
     st.session_state["loaded_gpx_id"] = gpx_id
     st.session_state["ready"] = False
+    st.session_state.pop("osm_fallback_gpx_id", None)
+    st.session_state.pop("osm_fallback_data", None)
 
-# Se l'utente preme il pulsante, svuota la cache per forzare dati aggiornati e avvia l'analisi
+# Se l'utente preme il pulsante, azzera solo il fallback locale della sua sessione
 if analizza_btn:
-    run_terrain_analysis.clear()
-    run_weather_analysis.clear()
+    st.session_state.pop("osm_fallback_gpx_id", None)
+    st.session_state.pop("osm_fallback_data", None)
     st.session_state["ready"] = True
 
 if not st.session_state.get("ready"):
@@ -126,11 +143,27 @@ if not st.session_state.get("ready"):
 if st.session_state.get("ready"):
     with st.spinner("Analisi fondo stradale (OpenStreetMap) e previsione 4D (ICON-2I 2.2 km)..."):
         try:
+            if st.session_state.get("osm_fallback_gpx_id") == gpx_id:
+                analyzer, rec = st.session_state["osm_fallback_data"]
+            else:
+                try:
+                    analyzer, rec = run_terrain_analysis(gpx_bytes=gpx_bytes)
+                except OverpassUnavailableError:
+                    analyzer = RaceEngineerAnalyzer(gpx_bytes)
+                    calc = RaceEngineerCalculator(analyzer.terrain_summary)
+                    calc.calculate()
+                    rec = calc.recommendation
+                    st.session_state["osm_fallback_gpx_id"] = gpx_id
+                    st.session_state["osm_fallback_data"] = (analyzer, rec)
+
             plugin = run_weather_analysis(
                 gpx_bytes=gpx_bytes,
                 date_str=str(data_partenza),
                 time_str=ora_partenza.strftime("%H:%M"),
                 avg_speed_kmh=float(ritmo_kmh),
+                osm_ok=analyzer.overpass_ok,
+                _analyzer=analyzer,
+                _rec=rec,
             )
         except Exception as exc:
             st.error(f"Errore durante l'elaborazione dei dati meteo/GPX: {exc}")
