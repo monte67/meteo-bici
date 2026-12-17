@@ -70,6 +70,7 @@ class RaceEngineerAnalyzer:
         self.other_pois = []
         self.all_water_nodes = []
         self.overpass_ok = False
+        self.overpass_error = None
 
     @staticmethod
     def _smooth_ele_by_distance(ele_vals, cum_dist_m, half_window_m=50.0, passes=2):
@@ -125,7 +126,7 @@ class RaceEngineerAnalyzer:
                     points.append({
                         "lat": point.latitude,
                         "lon": point.longitude,
-                        "ele": point.elevation if point.elevation is not None else 0.0,
+                        "ele": point.elevation if point.elevation is not None else np.nan,
                     })
 
         if not points:
@@ -136,7 +137,7 @@ class RaceEngineerAnalyzer:
                     points.append({
                         "lat": point.latitude,
                         "lon": point.longitude,
-                        "ele": point.elevation if point.elevation is not None else 0.0,
+                        "ele": point.elevation if point.elevation is not None else np.nan,
                     })
 
         if len(points) < 2:
@@ -163,7 +164,15 @@ class RaceEngineerAnalyzer:
         df["cum_dist_km"] = df["dist_m"].cumsum() / 1000.0
 
         cum_dist_m = df["cum_dist_km"].to_numpy(dtype=float) * 1000.0
-        ele_raw = pd.to_numeric(df["ele"], errors="coerce").ffill().bfill().fillna(0.0).to_numpy(dtype=float)
+        ele_raw = pd.to_numeric(df["ele"], errors="coerce").to_numpy(dtype=float)
+        valid = np.isfinite(ele_raw)
+        if valid.any():
+            missing = ~valid
+            if missing.any():
+                ele_raw[missing] = np.interp(cum_dist_m[missing], cum_dist_m[valid], ele_raw[valid])
+        else:
+            ele_raw = np.zeros(len(ele_raw), dtype=float)
+        df["ele"] = ele_raw
         df["ele_smooth"] = self._smooth_ele_by_distance(ele_raw, cum_dist_m, half_window_m=50.0, passes=2)
         df["gradient"] = self._compute_slope_by_distance(df["ele_smooth"].to_numpy(dtype=float), cum_dist_m, half_span_m=25.0) * 100.0
 
@@ -218,6 +227,11 @@ class RaceEngineerAnalyzer:
         if self.df.empty:
             return
 
+        self.overpass_ok = False
+        self.overpass_error = None
+        self.all_water_nodes = []
+        self.smart_water_stops = []
+
         chunk_dist_km = 4.0
         bboxes = []
         margin = 0.002
@@ -235,7 +249,9 @@ class RaceEngineerAnalyzer:
 
         query_elements = []
         for bbox in bboxes:
-            query_elements.append(f'way["highway"]{bbox};')
+            query_elements.append(
+                f'way["highway"]["highway"!~"^(motorway|motorway_link|trunk|trunk_link|steps)$"]{bbox};'
+            )
             query_elements.append(f'node["amenity"="drinking_water"]{bbox};')
 
         query = f"""
@@ -243,8 +259,7 @@ class RaceEngineerAnalyzer:
         (
           {"".join(query_elements)}
         );
-        (._;>;);
-        out body;
+        out geom;
         """
 
         overpass_urls = [
@@ -261,18 +276,42 @@ class RaceEngineerAnalyzer:
         }
 
         data = None
+        errors = []
+
         for url in overpass_urls:
             try:
-                response = requests.post(url, data={"data": query}, headers=headers, timeout=(10, 90))
-                if response.status_code == 200:
-                    data = response.json()
-                    self.overpass_ok = True
-                    break
-            except Exception:
+                response = requests.post(url, data={"data": query}, headers=headers, timeout=(10, 100))
+                if response.status_code != 200:
+                    errors.append(f"{url}: HTTP {response.status_code}")
+                    continue
+
+                candidate = response.json()
+                if not isinstance(candidate, dict):
+                    errors.append(f"{url}: JSON non valido")
+                    continue
+
+                remark = str(candidate.get("remark") or "").strip()
+                remark_l = remark.lower()
+                if any(tok in remark_l for tok in ("error", "timed out", "timeout", "out of memory")):
+                    errors.append(f"{url}: {remark}")
+                    continue
+
+                elements = candidate.get("elements")
+                if not isinstance(elements, list) or not elements:
+                    errors.append(f"{url}: nessun elemento restituito")
+                    continue
+
+                data = candidate
+                self.overpass_ok = True
+                break
+            except (requests.RequestException, ValueError) as exc:
+                errors.append(f"{url}: {exc}")
                 continue
 
         if not data:
+            self.overpass_error = " | ".join(errors) if errors else "Nessuna risposta valida da Overpass."
             return
+
         lat0_deg = float(self.df["lat"].mean())
         lon0_deg = float(self.df["lon"].mean())
         m_per_deg_lat = 111320.0
@@ -281,28 +320,39 @@ class RaceEngineerAnalyzer:
         def to_xy_m(lat, lon):
             return ((lon - lon0_deg) * m_per_deg_lon, (lat - lat0_deg) * m_per_deg_lat)
 
-        node_coords_map = {}
-        for el in data.get("elements", []):
-            if el["type"] == "node":
-                node_coords_map[el["id"]] = (el["lat"], el["lon"])
-                tags = el.get("tags", {})
-                if tags.get("amenity") == "drinking_water":
-                    self.all_water_nodes.append([el["lat"], el["lon"]])
-
         paved_lines = []
         gravel_lines = []
         gravel_grades = []
+        seen_water_ids = set()
 
         for el in data.get("elements", []):
-            if el["type"] == "way":
-                if "nodes" not in el or len(el["nodes"]) < 2:
+            el_type = el.get("type")
+            tags = el.get("tags", {})
+
+            if el_type == "node":
+                if tags.get("amenity") == "drinking_water":
+                    nid = el.get("id")
+                    if nid is not None and nid in seen_water_ids:
+                        continue
+                    lat, lon = el.get("lat"), el.get("lon")
+                    if lat is not None and lon is not None:
+                        self.all_water_nodes.append([lat, lon])
+                        if nid is not None:
+                            seen_water_ids.add(nid)
+
+            elif el_type == "way":
+                geom = el.get("geometry")
+                if not geom or len(geom) < 2:
                     continue
-                path_coords = [to_xy_m(*node_coords_map[nid]) for nid in el["nodes"] if nid in node_coords_map]
+                path_coords = [
+                    to_xy_m(pt["lat"], pt["lon"])
+                    for pt in geom
+                    if pt and pt.get("lat") is not None and pt.get("lon") is not None
+                ]
                 if len(path_coords) < 2:
                     continue
 
                 line_geom = LineString(path_coords)
-                tags = el.get("tags", {})
                 surface = tags.get("surface", "unknown")
                 highway = tags.get("highway", "unknown")
 
@@ -404,13 +454,14 @@ class RaceEngineerAnalyzer:
                 if current_km < next_search_km:
                     continue
                 px, py = to_xy_m(row["lat"], row["lon"])
-                idxs = water_tree.query_ball_point([px, py], WATER_SEARCH_RADIUS_M)
-                if idxs:
-                    found_water = self.all_water_nodes[idxs[0]]
+                dist, idx = water_tree.query([px, py], distance_upper_bound=WATER_SEARCH_RADIUS_M)
+                if np.isfinite(dist) and dist <= WATER_SEARCH_RADIUS_M and idx < len(self.all_water_nodes):
+                    found_water = self.all_water_nodes[int(idx)]
                     self.smart_water_stops.append({
                         "lat": found_water[0],
                         "lon": found_water[1],
                         "km_ref": round(current_km, 1),
+                        "dist_m": int(round(float(dist))),
                     })
                     next_search_km = current_km + WATER_SEARCH_INTERVAL_KM
 
@@ -482,7 +533,8 @@ class WeatherCorePro:
         self.avg_speed_kmh = 20.0
         self.winter_engine = WinterPhysicsEngine()
         self.current_step_km = 15.0
-        self.pump_elevation_m = float(self.df.iloc[0]["ele"]) if ("ele" in self.df.columns and len(self.df) > 0) else 0.0
+        ele_col = "ele_smooth" if "ele_smooth" in self.df.columns else "ele"
+        self.pump_elevation_m = float(self.df.iloc[0][ele_col]) if (ele_col in self.df.columns and len(self.df) > 0) else 0.0
 
     def setup_parameters(self, date_str, time_str, pump_temp, avg_speed_kmh=20.0):
         datetime_str = f"{date_str} {time_str}"
@@ -617,9 +669,10 @@ class WeatherCorePro:
 
     def _get_smart_checkpoints(self):
         idxs = {0, len(self.df) - 1}
-        if "ele" in self.df.columns:
-            idxs.add(self.df["ele"].idxmin())
-            idxs.add(self.df["ele"].idxmax())
+        ele_col = "ele_smooth" if "ele_smooth" in self.df.columns else "ele"
+        if ele_col in self.df.columns:
+            idxs.add(self.df[ele_col].idxmin())
+            idxs.add(self.df[ele_col].idxmax())
 
         total_dist_km = self.df["cum_dist_km"].iloc[-1] if len(self.df) > 0 else 0
         step_reale = max(2.5, min(total_dist_km / 10.0, 15.0))
@@ -658,9 +711,12 @@ class WeatherCorePro:
     def analyze_4d_weather(self):
         ele_col = "ele_smooth" if "ele_smooth" in self.df.columns else "ele"
         self.df["delta_dist_km"] = self.df["cum_dist_km"].diff().fillna(0)
-        self.df["delta_ele_m"] = self.df["ele"].diff().fillna(0) if "ele" in self.df.columns else 0.0
-        delta_dist_m = self.df["delta_dist_km"] * 1000.0
-        self.df["slope"] = np.where(delta_dist_m > 0, self.df["delta_ele_m"] / delta_dist_m, 0.0)
+        self.df["delta_ele_m"] = self.df[ele_col].diff().fillna(0) if ele_col in self.df.columns else 0.0
+        if "gradient" in self.df.columns:
+            self.df["slope"] = pd.to_numeric(self.df["gradient"], errors="coerce").fillna(0.0) / 100.0
+        else:
+            delta_dist_m = self.df["delta_dist_km"] * 1000.0
+            self.df["slope"] = np.where(delta_dist_m > 0, self.df["delta_ele_m"] / delta_dist_m, 0.0)
 
         v_flat = self.avg_speed_kmh
         v_min = 5.0
@@ -710,7 +766,7 @@ class WeatherCorePro:
             lats.append(round(row["lat"], 4))
             lons.append(round(row["lon"], 4))
             target_datetimes.append(row["estimated_time"])
-            elevations_gpx.append(row["ele"] if "ele" in self.df.columns else 0.0)
+            elevations_gpx.append(row[ele_col] if ele_col in self.df.columns else 0.0)
             checkpoint_kms.append(km)
 
             is_gravel_pt = bool(row["is_gravel"]) if "is_gravel" in self.df.columns else False
