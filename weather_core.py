@@ -71,11 +71,49 @@ class RaceEngineerAnalyzer:
         self.all_water_nodes = []
         self.overpass_ok = False
 
-    def _compute_elev_gain(self):
+    @staticmethod
+    def _smooth_ele_by_distance(ele_vals, cum_dist_m, half_window_m=50.0, passes=2):
+        arr = np.asarray(ele_vals, dtype=float)
+        d = np.asarray(cum_dist_m, dtype=float)
+        if len(arr) < 2:
+            return arr.copy()
+        for _ in range(passes):
+            prefix = np.concatenate([[0.0], np.cumsum(arr)])
+            left = np.searchsorted(d, d - half_window_m, side="left")
+            right = np.searchsorted(d, d + half_window_m, side="right")
+            counts = np.maximum(right - left, 1)
+            arr = (prefix[right] - prefix[left]) / counts
+        return arr
+
+    @staticmethod
+    def _compute_slope_by_distance(ele_smooth, cum_dist_m, half_span_m=25.0):
+        arr = np.asarray(ele_smooth, dtype=float)
+        d = np.asarray(cum_dist_m, dtype=float)
+        n = len(arr)
+        if n < 2:
+            return np.zeros(n, dtype=float)
+        left = np.clip(np.searchsorted(d, d - half_span_m, side="right") - 1, 0, n - 1)
+        right = np.clip(np.searchsorted(d, d + half_span_m, side="left"), 0, n - 1)
+        dd = d[right] - d[left]
+        de = arr[right] - arr[left]
+        return np.divide(de, dd, out=np.zeros(n, dtype=float), where=dd > 0.0)
+
+    def _compute_elev_gain(self, deadband_m=2.0):
         if "ele_smooth" not in self.df.columns or len(self.df) < 2:
             return 0
-        diffs = self.df["ele_smooth"].diff().fillna(0.0)
-        return int(round(diffs[diffs > 0].sum()))
+        vals = self.df["ele_smooth"].to_numpy(dtype=float)
+        finite_vals = vals[np.isfinite(vals)]
+        if len(finite_vals) < 2:
+            return 0
+        gain = 0.0
+        anchor = float(finite_vals[0])
+        for ef in finite_vals[1:]:
+            if ef >= anchor + deadband_m:
+                gain += ef - anchor
+                anchor = float(ef)
+            elif ef <= anchor - deadband_m:
+                anchor = float(ef)
+        return int(round(gain))
 
     def _parse_gpx(self):
         points = []
@@ -124,9 +162,10 @@ class RaceEngineerAnalyzer:
 
         df["cum_dist_km"] = df["dist_m"].cumsum() / 1000.0
 
-        df["ele_smooth"] = df["ele"].rolling(window=5, center=True).mean().fillna(df["ele"])
-        df["gradient"] = np.where(df["dist_m"] > 0, (df["ele_smooth"].diff() / df["dist_m"]) * 100.0, 0.0)
-        df["gradient"] = pd.Series(df["gradient"]).fillna(0.0).replace([np.inf, -np.inf], 0.0)
+        cum_dist_m = df["cum_dist_km"].to_numpy(dtype=float) * 1000.0
+        ele_raw = pd.to_numeric(df["ele"], errors="coerce").ffill().bfill().fillna(0.0).to_numpy(dtype=float)
+        df["ele_smooth"] = self._smooth_ele_by_distance(ele_raw, cum_dist_m, half_window_m=50.0, passes=2)
+        df["gradient"] = self._compute_slope_by_distance(df["ele_smooth"].to_numpy(dtype=float), cum_dist_m, half_span_m=25.0) * 100.0
 
         df["is_gravel"] = False
         df["gravel_grade"] = -1
@@ -234,6 +273,13 @@ class RaceEngineerAnalyzer:
 
         if not data:
             return
+        lat0_deg = float(self.df["lat"].mean())
+        lon0_deg = float(self.df["lon"].mean())
+        m_per_deg_lat = 111320.0
+        m_per_deg_lon = 111320.0 * math.cos(math.radians(lat0_deg))
+
+        def to_xy_m(lat, lon):
+            return ((lon - lon0_deg) * m_per_deg_lon, (lat - lat0_deg) * m_per_deg_lat)
 
         node_coords_map = {}
         for el in data.get("elements", []):
@@ -251,7 +297,7 @@ class RaceEngineerAnalyzer:
             if el["type"] == "way":
                 if "nodes" not in el or len(el["nodes"]) < 2:
                     continue
-                path_coords = [node_coords_map[nid] for nid in el["nodes"] if nid in node_coords_map]
+                path_coords = [to_xy_m(*node_coords_map[nid]) for nid in el["nodes"] if nid in node_coords_map]
                 if len(path_coords) < 2:
                     continue
 
@@ -282,13 +328,12 @@ class RaceEngineerAnalyzer:
         results_is_gravel = []
         results_gravel_grade = []
 
-        deg_to_m = 111000.0
-        max_dist_gravel = 30.0 / deg_to_m
-        max_dist_paved = 20.0 / deg_to_m
+        max_dist_gravel = 30.0
+        max_dist_paved = 20.0
         road_bias = 0.8
 
         for _, row in self.df.iterrows():
-            p = Point(row["lat"], row["lon"])
+            p = Point(to_xy_m(row["lat"], row["lon"]))
 
             d_paved = 9999.0
             if paved_tree:
@@ -316,12 +361,15 @@ class RaceEngineerAnalyzer:
         self.df["is_gravel"] = results_is_gravel
         self.df["gravel_grade"] = results_gravel_grade
 
-        erosione_mask = (self.df["is_gravel"]) & (self.df["gradient"].abs() >= 8.0)
-        self.df.loc[erosione_mask, "gravel_grade"] = np.maximum(self.df.loc[erosione_mask, "gravel_grade"], 3)
+        rolling_g = self.df["is_gravel"].astype(int).rolling(window=5, center=True, min_periods=1).mean()
+        self.df["is_gravel"] = rolling_g > 0.5
 
-        rolling_g = self.df["is_gravel"].astype(int).rolling(window=5, center=True).mean()
-        self.df["is_gravel"] = (rolling_g > 0.5).fillna(False)
-        self.df["gravel_grade"] = np.where(self.df["is_gravel"], self.df["gravel_grade"], -1)
+        grade_series = self.df["gravel_grade"].astype(float).where(self.df["gravel_grade"] >= 0, np.nan)
+        grade_series = grade_series.ffill().bfill().fillna(2.0)
+        self.df["gravel_grade"] = np.where(self.df["is_gravel"], grade_series.astype(int), -1)
+
+        erosione_mask = self.df["is_gravel"] & (self.df["gradient"].abs() >= 8.0)
+        self.df.loc[erosione_mask, "gravel_grade"] = np.maximum(self.df.loc[erosione_mask, "gravel_grade"], 3)
 
         total_dist = self.df["dist_m"].sum() / 1000.0
         gravel_dist = self.df[self.df["is_gravel"]]["dist_m"].sum() / 1000.0
@@ -348,14 +396,15 @@ class RaceEngineerAnalyzer:
         }
 
         if self.all_water_nodes:
-            water_tree = cKDTree(np.array(self.all_water_nodes))
+            water_coords_m = np.array([to_xy_m(lat, lon) for lat, lon in self.all_water_nodes], dtype=np.float64)
+            water_tree = cKDTree(water_coords_m)
             next_search_km = WATER_SEARCH_INTERVAL_KM
-            search_radius_deg = WATER_SEARCH_RADIUS_M / 111000.0
             for _, row in self.df.iterrows():
                 current_km = row["cum_dist_km"]
                 if current_km < next_search_km:
                     continue
-                idxs = water_tree.query_ball_point([row["lat"], row["lon"]], search_radius_deg)
+                px, py = to_xy_m(row["lat"], row["lon"])
+                idxs = water_tree.query_ball_point([px, py], WATER_SEARCH_RADIUS_M)
                 if idxs:
                     found_water = self.all_water_nodes[idxs[0]]
                     self.smart_water_stops.append({
@@ -607,6 +656,7 @@ class WeatherCorePro:
         return final_kms
 
     def analyze_4d_weather(self):
+        ele_col = "ele_smooth" if "ele_smooth" in self.df.columns else "ele"
         self.df["delta_dist_km"] = self.df["cum_dist_km"].diff().fillna(0)
         self.df["delta_ele_m"] = self.df["ele"].diff().fillna(0) if "ele" in self.df.columns else 0.0
         delta_dist_m = self.df["delta_dist_km"] * 1000.0
@@ -817,8 +867,15 @@ class WeatherCorePro:
 
             elevation_api = self._safe_get(data_list_base[i].get("elevation", 0))
             delta_h = elevation_gpx - elevation_api
-            temp_reale_aria = temp_api - (delta_h / 1000.0) * 6.5
-            dew_reale = min(dew - (delta_h / 1000.0) * 2.0, temp_reale_aria)
+            is_inversion = (delta_h < 0) and (solar_rad < 50.0)
+            t_lapse = 0.0 if is_inversion else 6.5
+            td_lapse = 0.0 if is_inversion else 2.0
+
+            temp_reale_aria = temp_api - (delta_h / 1000.0) * t_lapse
+            dew_reale = min(dew - (delta_h / 1000.0) * td_lapse, temp_reale_aria)
+            es_t = float(np.exp((17.27 * temp_reale_aria) / (temp_reale_aria + 237.3)))
+            es_td = float(np.exp((17.27 * dew_reale) / (dew_reale + 237.3)))
+            hum = round(float(np.clip(100.0 * es_td / max(es_t, 1e-6), 0.0, 100.0)), 1)
 
             idx_speed = (self.df["cum_dist_km"] - km).abs().argsort()[:1].values[0]
             current_speed = float(self.df.iloc[idx_speed]["instant_speed_kmh"])
@@ -843,6 +900,9 @@ class WeatherCorePro:
                 therm_level, therm_severity, therm_desc = map_winter_to_core_alarm(w_winter)
                 temp_reale_aria = float(w_winter["temp_2m_c"])
                 dew_reale = min(dew_reale, temp_reale_aria)
+                es_t_w = float(np.exp((17.27 * temp_reale_aria) / (temp_reale_aria + 237.3)))
+                es_td_w = float(np.exp((17.27 * dew_reale) / (dew_reale + 237.3)))
+                hum = round(float(np.clip(100.0 * es_td_w / max(es_t_w, 1e-6), 0.0, 100.0)), 1)
                 apparent_ciclista = round(float(w_winter["wind_chill_bike_c"]), 1)
                 t_surf_local = round(float(w_winter["t_surf_local_c"]), 1)
                 frost_pt = round(float(w_winter["frost_point_c"]), 1)
@@ -858,7 +918,7 @@ class WeatherCorePro:
                 t_surf_local = round(temp_reale_aria, 1)
                 frost_pt = round(dew_reale, 1)
                 w_road_val = 0.0
-                vis_val = int(self._fetch_var_base(w_row_base, "visibility", used_models) or 10000)
+                vis_val = int(self._fetch_var_base(w_row_base, "visibility", used_models, default=10000.0))
                 wcode_val = int(self._fetch_var_base(w_row_base, "weather_code", used_models))
                 gravel_only_val = False
                 winter_code = "SUMMER_MODE"
