@@ -1625,6 +1625,7 @@ class WeatherVisualizerPro(WeatherCorePro):
         if not self.weather_checkpoints:
             return {
                 "banner_type": "info",
+                "banner_color": "#607d8b",
                 "headline": "Dati meteo non disponibili per il percorso.",
                 "clothing": "Abbigliamento standard.",
                 "grip_summary": "Nessun dato fondo.",
@@ -1636,27 +1637,65 @@ class WeatherVisualizerPro(WeatherCorePro):
         worst_conv = max(self.weather_checkpoints, key=lambda x: x["conv_severity"])
         any_winter = any(w.get("is_winter", False) for w in self.weather_checkpoints)
 
+        def _summer_color(c_sev, t_sev):
+            if c_sev >= 5:
+                return "#800080"  # supercella / estremo (uguale alla mappa)
+            if c_sev == 4:
+                return "#c0392b"  # temporale severo
+            if t_sev >= 5:
+                return "#e74c3c"  # rischio colpo di calore
+            if t_sev == 4:
+                return "#e67e22"  # pericolo caldo
+            if c_sev == 3 or t_sev == 3:
+                return "#f39c12"  # attenzione / stress termico
+            if t_sev == 2:
+                return "#3498db"  # freddo estivo (BLU)
+            return "#2ecc71"      # ottimale
+
         # Banner principale
         if any_winter:
             sev = worst_therm["alarm_severity"]
-            if sev >= 5:
-                banner_type = "error"
-            elif sev >= 4:
-                banner_type = "warning"
+            w_code = worst_therm.get("winter_code", "")
+
+            if worst_therm.get("is_winter"):
+                banner_color = worst_therm.get("map_color") or WINTER_MAP_STYLES.get(w_code, ("#2ecc71", ""))[0]
+                if sev >= 5:
+                    banner_type = "error"
+                elif sev >= 4 or w_code in {"BLACK_ICE", "FREEZING_FOG", "EVAP_FREEZE", "FROST", "THAW_MUD"}:
+                    banner_type = "warning"
+                elif w_code == "SAFE":
+                    banner_type = "success"
+                else:
+                    banner_type = "info"
             else:
-                banner_type = "info"
+                # Giro misto in cui il picco peggiore è estivo:
+                # passiamo c_sev=0 così il colore resta coerente col testo di headline (solo worst_therm)
+                banner_color = _summer_color(0, sev)
+                if sev >= 4:
+                    banner_type = "error"
+                elif sev == 3:
+                    banner_type = "warning"
+                elif sev == 2:
+                    banner_type = "info"
+                else:
+                    banner_type = "success"
+
             headline = self._format_clean_headline(worst_therm["alarm_level"], worst_therm["alarm_desc"])
         else:
-            if worst_conv["conv_severity"] >= 4 or worst_therm["alarm_severity"] >= 4:
+            c_sev = worst_conv["conv_severity"]
+            t_sev = worst_therm["alarm_severity"]
+            banner_color = _summer_color(c_sev, t_sev)
+            if c_sev >= 4 or t_sev >= 4:
                 banner_type = "error"
-            elif worst_conv["conv_severity"] == 3 or worst_therm["alarm_severity"] == 3:
+            elif c_sev == 3 or t_sev == 3:
                 banner_type = "warning"
+            elif t_sev == 2:
+                banner_type = "info"
             else:
                 banner_type = "success"
+
             therm_clean = self._format_clean_headline(worst_therm["alarm_level"], worst_therm["alarm_desc"])
             headline = f"{worst_conv['conv_level']} | {therm_clean}"
-
-        # Consiglio abbigliamento pratico
         min_app = phys["min_apparent"]
         max_t = phys["max_temp"]
         if min_app <= -2.0:
@@ -1727,6 +1766,7 @@ class WeatherVisualizerPro(WeatherCorePro):
 
         return {
             "banner_type": banner_type,
+            "banner_color": banner_color,
             "headline": headline,
             "clothing": clothing,
             "grip_summary": grip_summary,
