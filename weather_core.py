@@ -38,6 +38,288 @@ CURRENT_MODEL = "ICON-2I Primary (2.2km) + Fallback D2/Globale"
 MIN_ABSOLUTE_PRESSURE_BAR = 1.80
 WINTER_REGIME_THRESHOLD_C = 14.0
 
+FREEZING_PRECIP_CODES = {56, 57, 66, 67}
+SNOW_MODERATE_CODES = {73, 75, 86}
+SNOW_LIGHT_CODES = {71, 77, 85}
+SLEET_CODES = {68, 69, 83, 84}
+RAIN_MODERATE_CODES = {63, 65, 81, 82}
+RAIN_LIGHT_CODES = {51, 53, 55, 61, 80}
+
+ALL_SNOW_CODES = SNOW_MODERATE_CODES | SNOW_LIGHT_CODES | SLEET_CODES
+ALL_RAIN_CODES = RAIN_MODERATE_CODES | RAIN_LIGHT_CODES
+
+ICE_HAZARD_CODES = {"FREEZING_RAIN", "BLACK_ICE", "FREEZING_FOG", "EVAP_FREEZE"}
+SNOW_OVERRIDE_BASE = {"SAFE", "COLD_DAMP", "THAW_MUD", "DENSE_FOG", "SEVERE_WINDCHILL"}
+LIGHT_RAIN_MM_H = 0.2
+PRECIP_RAIN_FALLBACK_CODES = ALL_RAIN_CODES | FREEZING_PRECIP_CODES | SLEET_CODES
+RAIN_PROMOTE_BASE = {"DENSE_FOG", "SEVERE_WINDCHILL"}
+CO_CONDITION_LABELS = {
+    "EXTREME_COLD": "freddo estremo",
+    "SEVERE_WINDCHILL": "freddo intenso",
+    "DENSE_FOG": "nebbia fitta",
+    "FROST": "brina",
+    "THAW_MUD": "disgelo su sterrato",
+}
+
+WINTER_MAP_STYLES = {
+    "FREEZING_RAIN": ("#e74c3c", "🔴 GELICIDIO (Ghiaccio Vitreo)"),
+    "BLACK_ICE": ("#e67e22", "🟠 GHIACCIO NERO"),
+    "FREEZING_FOG": ("#e67e22", "🟠 GALAVERNA (Nebbia Gelata)"),
+    "EVAP_FREEZE": ("#e67e22", "🟠 RIGELO EVAPORATIVO"),
+    "FROST": ("#e67e22", "🟠 BRINA DA IRRAGGIAMENTO"),
+    "DENSE_FOG": ("#7f8c8d", "🟡 NEBBIA FITTA (< 800m)"),
+    "THAW_MUD": ("#f1c40f", "🟡 DISGELO GRAVEL (Fango)"),
+    "EXTREME_COLD": ("#1f618d", "🔵 FREDDO ESTREMO (<= -10°C)"),
+    "SEVERE_WINDCHILL": ("#2980b9", "🔵 FREDDO INTENSO (<= -5°C)"),
+    "SNOW_MODERATE": ("#4834d4", "❄️ NEVE MODERATA/FORTE"),
+    "SLEET": ("#0097a7", "🌨️ PIOGGIA MISTA A NEVE"),
+    "SNOW_LIGHT": ("#686de0", "🌨️ NEVE DEBOLE"),
+    "SNOW_GROUND": ("#5c6bc0", "🧊 NEVE AL SUOLO"),
+    "RAIN_MODERATE": ("#2980b9", "🌧️ PIOGGIA MODERATA/FORTE"),
+    "RAIN_LIGHT": ("#3498db", "💧 PIOGGIA DEBOLE"),
+    "GRAVEL_MUD": ("#8e44ad", "💩 FANGO GRAVEL"),
+    "WET_ROAD": ("#5bc0de", "💧 FONDO BAGNATO"),
+    "COLD_DAMP": ("#5bc0de", "💧 FREDDO / UMIDO"),
+    "SAFE": ("#2ecc71", "🟢 FONDO REGOLARE"),
+}
+
+
+def _safe_float(val, default=0.0):
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def _safe_int(val, default=0):
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return default
+    return int(out) if math.isfinite(out) else default
+
+
+def apply_wet_weather_override(
+    winter_code,
+    therm_level,
+    therm_severity,
+    therm_desc,
+    map_color,
+    map_condition,
+    *,
+    rain,
+    wcode_val,
+    w_road_val,
+    soil,
+    surface_pt,
+    snowfall_cm=0.0,
+    snow_depth_m=0.0,
+    gravel_only_ice=False,
+):
+    rain_f = _safe_float(rain, 0.0)
+    snow_cm = _safe_float(snowfall_cm, 0.0)
+    snow_d_m = _safe_float(snow_depth_m, 0.0)
+    wcode_i = _safe_int(wcode_val, 0)
+    w_road_f = _safe_float(w_road_val, 0.0)
+    soil_f = _safe_float(soil, 0.0)
+    is_gravel = str(surface_pt).lower() in {"gravel", "unpaved", "dirt", "track"}
+
+    depth_note = f" Neve al suolo (~{snow_d_m * 100:.0f} cm)." if snow_d_m >= 0.02 else ""
+    co_label = CO_CONDITION_LABELS.get(winter_code)
+    co_note = f" Presente anche {co_label}." if co_label else ""
+    mud_note = (
+        f" Terreno saturo su sterrato (Soil={soil_f:.3f})."
+        if is_gravel and soil_f > 0.45
+        else ""
+    )
+
+    # 1. Precipitazione congelante: promuove sempre a FREEZING_RAIN
+    if wcode_i in FREEZING_PRECIP_CODES and winter_code != "FREEZING_RAIN":
+        code = "FREEZING_RAIN"
+        color, cond = WINTER_MAP_STYLES[code]
+        return (
+            code,
+            "🔴 Gelicidio",
+            5,
+            f"Precipitazione congelante (WMO {wcode_i}, {rain_f:.1f} mm/h): rischio ghiaccio vitreo.{depth_note}",
+            color,
+            cond,
+            False,
+        )
+
+    # 2. Neve attiva e pioggia mista a neve
+    is_snow_mod = wcode_i in SNOW_MODERATE_CODES or snow_cm >= 0.5
+    is_sleet = wcode_i in SLEET_CODES
+    is_snow_light = (wcode_i in SNOW_LIGHT_CODES or snow_cm >= 0.1) and not is_snow_mod and not is_sleet
+
+    if is_snow_mod or is_sleet or is_snow_light:
+        snow_parts = [f"WMO {wcode_i}"] + ([f"{snow_cm:.1f} cm/h"] if snow_cm > 0 else [])
+        snow_tag = ", ".join(snow_parts)
+
+        if is_snow_mod:
+            code, label, sev = "SNOW_MODERATE", "❄️ Neve", 4
+            detail = f"Nevicata moderata/forte ({snow_tag})."
+        elif is_sleet:
+            sleet_parts = (
+                [f"WMO {wcode_i}"]
+                + ([f"{rain_f:.1f} mm/h"] if rain_f > 0 else [])
+                + ([f"{snow_cm:.1f} cm/h"] if snow_cm > 0 else [])
+            )
+            code, label, sev = "SLEET", "🌨️ Pioggia e neve", 4
+            detail = f"Precipitazione mista ({', '.join(sleet_parts)})."
+        else:
+            code, label, sev = "SNOW_LIGHT", "🌨️ Neve debole", 3
+            detail = f"Nevischio o fiocchi sparsi ({snow_tag})."
+
+        if winter_code in ICE_HAZARD_CODES:
+            return (
+                winter_code,
+                therm_level,
+                therm_severity,
+                f"{therm_desc} {detail}{depth_note}",
+                map_color,
+                map_condition,
+                gravel_only_ice,
+            )
+
+        if is_snow_mod or is_sleet or winter_code in SNOW_OVERRIDE_BASE:
+            color, cond = WINTER_MAP_STYLES[code]
+            return (
+                code,
+                label,
+                sev,
+                f"{detail} Aderenza compromessa e rischio ghiaccio sotto la neve.{depth_note}{co_note}",
+                color,
+                cond,
+                False,
+            )
+
+        return (
+            winter_code,
+            therm_level,
+            therm_severity,
+            f"{therm_desc} {detail}{depth_note}",
+            map_color,
+            map_condition,
+            gravel_only_ice,
+        )
+
+    # 3. Pioggia liquida, neve residua al suolo, fango gravel, fondo bagnato
+    is_rain_mod = rain_f > 1.0 or wcode_i in RAIN_MODERATE_CODES
+    has_active_rain = rain_f >= LIGHT_RAIN_MM_H or wcode_i in ALL_RAIN_CODES
+
+    if is_rain_mod and winter_code in ({"SAFE", "COLD_DAMP"} | RAIN_PROMOTE_BASE):
+        code = "RAIN_MODERATE"
+        color, cond = WINTER_MAP_STYLES[code]
+        return (
+            code,
+            "🔵 Pioggia",
+            3,
+            f"WMO {wcode_i}, {rain_f:.1f} mm/h, W_road={w_road_f:.2f}: fondo bagnato e scivoloso.{mud_note}{depth_note}{co_note}",
+            color,
+            cond,
+            False,
+        )
+
+    if winter_code not in {"SAFE", "COLD_DAMP"}:
+        extra_notes = ""
+        if has_active_rain and winter_code != "FREEZING_RAIN":
+            extra_notes += (
+                f" Pioggia attiva (WMO {wcode_i}, {rain_f:.1f} mm/h)."
+                if rain_f > 0
+                else f" Pioggia attiva (WMO {wcode_i})."
+            )
+        if depth_note and winter_code != "THAW_MUD":
+            extra_notes += depth_note
+
+        if extra_notes:
+            return (
+                winter_code,
+                therm_level,
+                therm_severity,
+                f"{therm_desc}{extra_notes}",
+                map_color,
+                map_condition,
+                gravel_only_ice,
+            )
+        return (
+            winter_code,
+            therm_level,
+            therm_severity,
+            therm_desc,
+            map_color,
+            map_condition,
+            gravel_only_ice,
+        )
+
+    if has_active_rain:
+        code = "RAIN_LIGHT"
+        color, cond = WINTER_MAP_STYLES[code]
+        rain_sev = 3 if snow_d_m >= 0.02 else 2
+        return (
+            code,
+            "🔵 Pioggia debole",
+            rain_sev,
+            f"WMO {wcode_i}, {rain_f:.1f} mm/h, W_road={w_road_f:.2f}: aderenza ridotta.{mud_note}{depth_note}",
+            color,
+            cond,
+            False,
+        )
+
+    # 4. Neve residua al suolo (>= 2 cm) senza precipitazioni attive
+    if snow_d_m >= 0.02:
+        code = "SNOW_GROUND"
+        color, cond = WINTER_MAP_STYLES[code]
+        return (
+            code,
+            "🧊 Neve al suolo",
+            3,
+            f"Accumulo residuo (~{snow_d_m * 100:.0f} cm): tratti scivolosi o ghiacciati.",
+            color,
+            cond,
+            False,
+        )
+
+    if is_gravel and soil_f > 0.45:
+        code = "GRAVEL_MUD"
+        color, cond = WINTER_MAP_STYLES[code]
+        return (
+            code,
+            "🟡 Fango gravel",
+            3,
+            f"Terreno saturo su sterrato (Soil={soil_f:.3f}): rischio fango.",
+            color,
+            cond,
+            False,
+        )
+
+    if w_road_f >= 0.30:
+        code = "WET_ROAD"
+        color, cond = WINTER_MAP_STYLES[code]
+        return (
+            code,
+            "💧 Fondo bagnato",
+            2,
+            f"Bagnato residuo (W_road={w_road_f:.2f}): aderenza ridotta.",
+            color,
+            cond,
+            False,
+        )
+
+    return (
+        winter_code,
+        therm_level,
+        therm_severity,
+        therm_desc,
+        map_color,
+        map_condition,
+        gravel_only_ice,
+    )
 
 class RaceEngineerAnalyzer:
     def __init__(self, gpx_source):
@@ -839,19 +1121,6 @@ class WeatherCorePro:
             if r_conv.status_code == 200:
                 data_list_conv = r_conv.json() if isinstance(r_conv.json(), list) else [r_conv.json()]
 
-        WINTER_MAP_STYLES = {
-            "FREEZING_RAIN": ("#e74c3c", "🔴 GELICIDIO (Ghiaccio Vitreo)"),
-            "BLACK_ICE": ("#e67e22", "🟠 GHIACCIO NERO"),
-            "FREEZING_FOG": ("#e67e22", "🟠 GALAVERNA (Nebbia Gelata)"),
-            "EVAP_FREEZE": ("#e67e22", "🟠 RIGELO EVAPORATIVO"),
-            "FROST": ("#e67e22", "🟠 BRINA DA IRRAGGIAMENTO"),
-            "DENSE_FOG": ("#7f8c8d", "🟡 NEBBIA FITTA (< 800m)"),
-            "THAW_MUD": ("#f1c40f", "🟡 DISGELO GRAVEL (Fango)"),
-            "EXTREME_COLD": ("#1f618d", "🔵 FREDDO ESTREMO (<= -10°C)"),
-            "SEVERE_WINDCHILL": ("#2980b9", "🔵 FREDDO INTENSO (<= -5°C)"),
-            "COLD_DAMP": ("#5bc0de", "💧 FREDDO / UMIDO"),
-            "SAFE": ("#2ecc71", "🟢 FONDO REGOLARE"),
-        }
 
         for i in range(len(data_list_base)):
             km = checkpoint_kms[i]
@@ -878,7 +1147,10 @@ class WeatherCorePro:
             apparent_temp_api = self._fetch_var_base(
                 w_row_base, "apparent_temperature", used_models, default=temp_api
             )
-            rain = self._fetch_var_base(w_row_base, "precipitation", used_models)
+            precip_total = self._fetch_var_base(w_row_base, "precipitation", used_models)
+            rain_liquid = self._fetch_var_base(w_row_base, "rain", None, default=None)
+            snowfall_cm = round(_safe_float(self._fetch_var_base(w_row_base, "snowfall", None, default=0.0)), 1)
+            snow_depth_m = round(_safe_float(self._fetch_var_base(w_row_base, "snow_depth", None, default=0.0)), 2)
             wind = self._fetch_var_base(w_row_base, "wind_speed_10m", used_models)
             wind_gusts = self._fetch_var_base(w_row_base, "wind_gusts_10m", used_models)
             wind_dir = self._fetch_var_base(w_row_base, "wind_direction_10m", used_models)
@@ -968,6 +1240,7 @@ class WeatherCorePro:
                 gravel_only_val = bool(w_winter["gravel_only_ice"]) if "gravel_only_ice" in w_winter else False
                 winter_code = str(w_winter["alert_code"])
                 map_color, map_condition = WINTER_MAP_STYLES.get(winter_code, ("#2ecc71", "🟢 FONDO REGOLARE"))
+
             else:
                 apparent_ciclista = self._calculate_apparent_temp(temp_reale_aria, hum, wind, current_speed)
                 therm_level, therm_severity, therm_desc = self._get_thermal_alarm(temp_reale_aria, apparent_ciclista, wind, solar_rad)
@@ -979,6 +1252,42 @@ class WeatherCorePro:
                 gravel_only_val = False
                 winter_code = "SUMMER_MODE"
                 map_color, map_condition = None, None
+            if rain_liquid is None or (
+                rain_liquid == 0.0
+                and snowfall_cm <= 0.0
+                and wcode_val in PRECIP_RAIN_FALLBACK_CODES
+                and precip_total > 0.0
+            ):
+                rain = precip_total
+            else:
+                rain = rain_liquid
+            rain = round(_safe_float(rain), 1)
+
+            if is_winter_regime:
+                (
+                    winter_code,
+                    therm_level,
+                    therm_severity,
+                    therm_desc,
+                    map_color,
+                    map_condition,
+                    gravel_only_val,
+                ) = apply_wet_weather_override(
+                    winter_code,
+                    therm_level,
+                    therm_severity,
+                    therm_desc,
+                    map_color,
+                    map_condition,
+                    rain=rain,
+                    wcode_val=wcode_val,
+                    w_road_val=w_road_val,
+                    soil=soil,
+                    surface_pt=surface_pt,
+                    snowfall_cm=snowfall_cm,
+                    snow_depth_m=snow_depth_m,
+                    gravel_only_ice=gravel_only_val,
+                )
 
             w_data = {
                 "km": round(float(km), 2),
@@ -991,6 +1300,9 @@ class WeatherCorePro:
                 "apparent_temp_api": round(apparent_temp_api, 1),
                 "apparent_temp": apparent_ciclista,
                 "rain": rain,
+                "precip_total": round(_safe_float(precip_total), 1),
+                "snowfall": snowfall_cm,
+                "snow_depth": snow_depth_m,
                 "wind": wind,
                 "wind_gusts": max(wind, wind_gusts),
                 "wind_dir": wind_dir,
@@ -1063,28 +1375,63 @@ class WeatherCorePro:
                 "delta_meteo_bar": 0.0,
                 "notes": ["⚠️ Meteo non disponibile"],
                 "min_spread": 10.0,
+                "has_ice_or_frost": False,
+                "has_freezing": False,
+                "has_snow": False,
+                "has_snow_ground": False,
+                "has_rain": False,
+                "max_rain": 0.0,
+                "max_snowfall_cm": 0.0,
+                "max_snow_depth_m": 0.0,
+                "max_w_road": 0.0,
             }
 
-        max_rain = max(w["rain"] for w in self.weather_checkpoints)
-        avg_soil = float(np.mean([w["soil"] for w in self.weather_checkpoints]))
-        max_hum = max(w["hum"] for w in self.weather_checkpoints)
-        max_w_road = max(w.get("w_road_idx", 0.0) for w in self.weather_checkpoints)
+        max_rain = max((_safe_float(w.get("rain")) for w in self.weather_checkpoints), default=0.0)
+        max_snowfall_cm = max((_safe_float(w.get("snowfall")) for w in self.weather_checkpoints), default=0.0)
+        max_snow_depth_m = max((_safe_float(w.get("snow_depth")) for w in self.weather_checkpoints), default=0.0)
+        avg_soil = float(np.mean([_safe_float(w.get("soil")) for w in self.weather_checkpoints]))
+        max_hum = max((_safe_float(w.get("hum")) for w in self.weather_checkpoints), default=0.0)
+        max_w_road = max((_safe_float(w.get("w_road_idx")) for w in self.weather_checkpoints), default=0.0)
         min_apparent = min(w["apparent_temp"] for w in self.weather_checkpoints)
         max_temp = max(w["temp"] for w in self.weather_checkpoints)
 
-        has_ice_or_frost = any(
-            w.get("winter_code") in {"BLACK_ICE", "FREEZING_RAIN", "FREEZING_FOG", "EVAP_FREEZE", "FROST"}
-            for w in self.weather_checkpoints
+        wcodes = {_safe_int(w.get("weather_code")) for w in self.weather_checkpoints}
+        winter_codes = {str(w.get("winter_code", "")) for w in self.weather_checkpoints}
+
+        has_freezing = bool(wcodes & FREEZING_PRECIP_CODES) or ("FREEZING_RAIN" in winter_codes)
+        has_snow = (
+            max_snowfall_cm >= 0.1
+            or bool(wcodes & ALL_SNOW_CODES)
+            or bool(winter_codes & {"SNOW_MODERATE", "SNOW_LIGHT", "SLEET"})
+        )
+        has_snow_ground = max_snow_depth_m >= 0.02 or ("SNOW_GROUND" in winter_codes)
+        has_rain = max_rain >= LIGHT_RAIN_MM_H or bool(wcodes & ALL_RAIN_CODES)
+        has_ice_or_frost = bool(
+            winter_codes & {"BLACK_ICE", "FREEZING_RAIN", "FREEZING_FOG", "EVAP_FREEZE", "FROST"}
         )
 
         min_dew_spread = min(w["temp"] - w["dew"] for w in self.weather_checkpoints)
 
-        rain_corr = 0.15 if max_rain > 0.2 else 0.0
+        freezing_corr = 0.25 if has_freezing else 0.0
+        snow_corr = 0.25 if has_snow else 0.0
+        slush_corr = 0.25 if (has_snow_ground and has_rain) else 0.0
+        snow_ground_corr = 0.20 if has_snow_ground else 0.0
         ice_corr = 0.15 if has_ice_or_frost else 0.0
+        rain_corr = 0.15 if has_rain else 0.0
         soil_corr = 0.10 if avg_soil > 0.40 else 0.0
-        wet_mem_corr = 0.10 if (max_w_road >= 0.30 and rain_corr == 0.0) else 0.0
+        wet_mem_corr = 0.10 if (max_w_road >= 0.30 and rain_corr == 0.0 and snow_corr == 0.0) else 0.0
         slick_corr = 0.10 if (min_dew_spread < 2.5 or max_hum > 92) else 0.0
-        grip_correction = max(rain_corr, ice_corr, soil_corr, wet_mem_corr, slick_corr)
+        grip_correction = max(
+            freezing_corr,
+            snow_corr,
+            slush_corr,
+            snow_ground_corr,
+            ice_corr,
+            rain_corr,
+            soil_corr,
+            wet_mem_corr,
+            slick_corr,
+        )
 
         target_ant_ride = max(MIN_ABSOLUTE_PRESSURE_BAR, target_ant_base - grip_correction)
         target_post_ride = max(MIN_ABSOLUTE_PRESSURE_BAR, target_post_base - grip_correction)
@@ -1122,10 +1469,20 @@ class WeatherCorePro:
                 f"{delta_thermal_bar:+.2f} bar"
             )
 
-        if ice_corr > 0:
+        if freezing_corr > 0:
+            notes.append(f"🔴 Correzione aderenza (gelicidio previsto): {-freezing_corr:+.2f} bar")
+        elif snow_corr > 0:
+            snow_lbl = f"neve/mista, {max_snowfall_cm:.1f} cm/h" if max_snowfall_cm > 0 else "neve/mista da codice WMO"
+            notes.append(f"❄️ Correzione aderenza ({snow_lbl}): {-snow_corr:+.2f} bar")
+        elif slush_corr > 0:
+            notes.append(f"🌨️ Correzione aderenza (pioggia su neve ~{max_snow_depth_m * 100:.0f} cm): {-slush_corr:+.2f} bar")
+        elif snow_ground_corr > 0:
+            notes.append(f"🧊 Correzione aderenza (neve al suolo ~{max_snow_depth_m * 100:.0f} cm): {-snow_ground_corr:+.2f} bar")
+        elif ice_corr > 0:
             notes.append(f"❄️ Correzione aderenza (ghiaccio o brina previsti): {-ice_corr:+.2f} bar")
         elif rain_corr > 0:
-            notes.append(f"🌧️ Correzione aderenza (pioggia prevista, {max_rain:.1f} mm): {-rain_corr:+.2f} bar")
+            rain_lbl = f"pioggia prevista, {max_rain:.1f} mm" if max_rain > 0 else "pioggia prevista da codice WMO"
+            notes.append(f"🌧️ Correzione aderenza ({rain_lbl}): {-rain_corr:+.2f} bar")
         elif wet_mem_corr > 0:
             notes.append(f"💧 Correzione aderenza (fondo umido recente, W_road={max_w_road:.2f}): {-wet_mem_corr:+.2f} bar")
         elif soil_corr > 0:
@@ -1150,7 +1507,13 @@ class WeatherCorePro:
             "notes": notes,
             "min_spread": round(min_dew_spread, 1),
             "has_ice_or_frost": has_ice_or_frost,
+            "has_freezing": has_freezing,
+            "has_snow": has_snow,
+            "has_snow_ground": has_snow_ground,
+            "has_rain": has_rain,
             "max_rain": round(max_rain, 1),
+            "max_snowfall_cm": round(max_snowfall_cm, 1),
+            "max_snow_depth_m": round(max_snow_depth_m, 2),
             "max_w_road": round(max_w_road, 2),
         }
 
@@ -1317,11 +1680,25 @@ class WeatherVisualizerPro(WeatherCorePro):
             clothing = f"Temperatura ideale ({min_app:.1f}°C → {max_t:.1f}°C): completino estivo con mantellina leggera."
 
         # Sintesi fondo
-        if phys["has_ice_or_frost"]:
+        if phys.get("has_freezing"):
+            grip_summary = "Gelicidio previsto: rischio ghiaccio vitreo, uscita fortemente sconsigliata."
+        elif phys.get("has_snow"):
+            snow_cm = phys.get("max_snowfall_cm", 0.0)
+            snow_tag = f"fino a {snow_cm:.1f} cm/h" if snow_cm > 0 else "da codice WMO"
+            grip_summary = f"Neve o pioggia mista prevista ({snow_tag}): aderenza compromessa e possibili lastroni nascosti."
+        elif phys.get("has_snow_ground") and phys.get("has_rain"):
+            depth_cm = phys.get("max_snow_depth_m", 0.0) * 100
+            grip_summary = f"Pioggia su neve residua (~{depth_cm:.0f} cm): poltiglia molto scivolosa e spazi di frenata lunghi."
+        elif phys.get("has_snow_ground"):
+            depth_cm = phys.get("max_snow_depth_m", 0.0) * 100
+            grip_summary = f"Neve residua al suolo (~{depth_cm:.0f} cm): possibili tratti ghiacciati o scivolosi."
+        elif phys.get("has_ice_or_frost"):
             grip_summary = "Attenzione a brina o ghiaccio su strisce bianche, ponti e tratti in ombra: guida fluida senza pieghe brusche."
-        elif phys["max_rain"] > 0.2:
-            grip_summary = f"Pioggia prevista (fino a {phys['max_rain']} mm): asfalto scivoloso e spazi di frenata allungati."
-        elif phys["max_w_road"] >= 0.30:
+        elif phys.get("has_rain"):
+            max_rain = phys.get("max_rain", 0.0)
+            rain_tag = f"fino a {max_rain:.1f} mm" if max_rain > 0 else "da codice WMO"
+            grip_summary = f"Pioggia prevista ({rain_tag}): asfalto scivoloso e spazi di frenata allungati."
+        elif phys.get("max_w_road", 0.0) >= 0.30:
             grip_summary = "Fondo ancora umido/bagnato da piogge recenti anche senza precipitazioni in atto."
         else:
             grip_summary = "Fondo prevalentemente asciutto con aderenza regolare."
@@ -1428,12 +1805,21 @@ class WeatherVisualizerPro(WeatherCorePro):
                 condition = w["map_condition"]
                 if w["alarm_severity"] <= 1 and w["winter_code"] == "SAFE":
                     line_weight = 6
+                precip_parts = []
+                if w.get("rain", 0.0) > 0:
+                    precip_parts.append(f"Pioggia: {w['rain']:.1f} mm/h")
+                if w.get("snowfall", 0.0) > 0:
+                    precip_parts.append(f"Neve: {w['snowfall']:.1f} cm/h")
+                if w.get("snow_depth", 0.0) >= 0.02:
+                    precip_parts.append(f"Suolo: ~{w['snow_depth'] * 100:.0f} cm neve")
+                precip_line = f"{' | '.join(precip_parts)}<br>" if precip_parts else ""
                 popup_html = (
                     f"<b>Tratto {km_start:.1f} - {km_end:.1f} km ({w['time']})</b><br>"
                     f"Modello: {w['model']} | Fondo: {w.get('surface_type', 'asphalt')}<br>"
                     f"<b>{condition}</b><br>"
                     f"Aria: {w['temp']}°C (Percepita: {w['apparent_temp']}°C)<br>"
                     f"Suolo: {w['t_surf']}°C | Punto Brina: {w['frost_point']}°C<br>"
+                    f"{precip_line}"
                     f"Bagnato Stradale (W_road): {w['w_road_idx']:.2f} | Vento: {w['wind']} km/h<br>"
                     f"<small>{w['alarm_desc']}</small>"
                 )
@@ -1468,7 +1854,7 @@ class WeatherVisualizerPro(WeatherCorePro):
                     line_color, condition = "#d35400", f"💨 VENTO FORTE ({w['wind']}km/h)"
                 elif w["alarm_severity"] >= 3:
                     line_color, condition = "#f39c12", "☀️ STRESS TERMICO"
-                elif w["rain"] > 0.1:
+                elif w["rain"] >= LIGHT_RAIN_MM_H:
                     line_color, condition = "#3498db", f"💧 PIOGGIA LEGGERA ({w['rain']}mm)"
                 else:
                     line_color, condition = "#2ecc71", "🟢 CONDIZIONI OTTIMALI"
