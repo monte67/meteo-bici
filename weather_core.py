@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 import math
 import re
+import html
 import gpxpy
 import pandas as pd
 import numpy as np
@@ -83,6 +84,27 @@ WINTER_MAP_STYLES = {
     "SAFE": ("#2ecc71", "🟢 FONDO REGOLARE"),
 }
 
+MAP_LEGEND_LABELS = {
+    "FREEZING_RAIN": "Gelicidio (ghiaccio vitreo)",
+    "BLACK_ICE": "Ghiaccio nero",
+    "FREEZING_FOG": "Galaverna (nebbia gelata)",
+    "EVAP_FREEZE": "Rigelo evaporativo",
+    "FROST": "Brina da irraggiamento",
+    "DENSE_FOG": "Nebbia fitta (< 800m)",
+    "THAW_MUD": "Disgelo gravel (fango)",
+    "EXTREME_COLD": "Freddo estremo (≤ -10°C)",
+    "SEVERE_WINDCHILL": "Freddo intenso (≤ -5°C)",
+    "SNOW_MODERATE": "Neve moderata/forte",
+    "SLEET": "Pioggia mista a neve",
+    "SNOW_LIGHT": "Neve debole",
+    "SNOW_GROUND": "Neve al suolo",
+    "RAIN_MODERATE": "Pioggia moderata/forte",
+    "RAIN_LIGHT": "Pioggia debole",
+    "GRAVEL_MUD": "Fango gravel",
+    "WET_ROAD": "Fondo bagnato",
+    "COLD_DAMP": "Freddo / umido",
+    "SAFE": "Fondo regolare",
+}
 
 def _safe_float(val, default=0.0):
     if val is None or isinstance(val, bool):
@@ -1039,7 +1061,7 @@ class WeatherCorePro:
         self.weather_checkpoints = []
         self.missing_temp_checkpoints = []
         temps = []
-        lats, lons, target_datetimes, elevations_gpx, checkpoint_kms = [], [], [], [], []
+        lats, lons, target_datetimes, elevations_gpx, checkpoint_kms, checkpoint_indices = [], [], [], [], [], []
         checkpoint_surfaces, checkpoint_bearings, checkpoint_has_gravel = [], [], []
 
         for c_i, km in enumerate(checkpoints):
@@ -1050,6 +1072,7 @@ class WeatherCorePro:
             target_datetimes.append(row["estimated_time"])
             elevations_gpx.append(row[ele_col] if ele_col in self.df.columns else 0.0)
             checkpoint_kms.append(km)
+            checkpoint_indices.append(int(idx))
 
             is_gravel_pt = bool(row["is_gravel"]) if "is_gravel" in self.df.columns else False
             checkpoint_surfaces.append("gravel" if is_gravel_pt else "asphalt")
@@ -1126,6 +1149,7 @@ class WeatherCorePro:
             km = checkpoint_kms[i]
             target = target_datetimes[i]
             elevation_gpx = elevations_gpx[i]
+            point_idx = checkpoint_indices[i]
             lat, lon = lats[i], lons[i]
             surface_pt = checkpoint_surfaces[i]
             sector_has_gravel = checkpoint_has_gravel[i]
@@ -1294,6 +1318,7 @@ class WeatherCorePro:
 
             w_data = {
                 "km": round(float(km), 2),
+                "point_idx": point_idx,
                 "time": target.strftime("%H:%M"),
                 "model": used_model_name,
                 "cape_origin": cape_origin,
@@ -1803,6 +1828,90 @@ class WeatherVisualizerPro(WeatherCorePro):
         out["lat"] = out["lat"].values + (right_north_m / m_per_deg_lat)
         out["lon"] = out["lon"].values + (right_east_m / np.maximum(m_per_deg_lon, 1e-6))
         return out
+
+    @staticmethod
+    def _build_map_legend_html(legend_items, has_wind_arrows=False, has_winter=False, has_summer=False):
+        """Costruisce la legenda HTML fissa in basso a sinistra per la mappa Folium."""
+        def _row(color, label):
+            return (
+                f'<div style="display:flex;align-items:center;gap:7px;margin:2px 0;">'
+                f'<span style="display:inline-block;width:14px;height:5px;border-radius:3px;'
+                f'background:{html.escape(color)};border:1px solid rgba(0,0,0,0.12);flex-shrink:0;"></span>'
+                f'<span>{html.escape(label)}</span></div>'
+            )
+
+        rows_html = "".join(_row(c, lbl) for c, lbl in legend_items)
+        if not rows_html:
+            rows_html = '<div style="color:#666;">Nessun segmento meteo</div>'
+
+        wind_html = ""
+        if has_wind_arrows:
+            wind_html = (
+                '<div style="margin-top:6px;padding-top:5px;border-top:1px solid rgba(0,0,0,0.12);'
+                'font-size:10.5px;line-height:1.4;">'
+                '<strong>➤ Frecce vento (con zoom):</strong><br>'
+                '<span style="color:#e74c3c;">●</span> Contro &nbsp;'
+                '<span style="color:#2ecc71;">●</span> Favore &nbsp;'
+                '<span style="color:#f39c12;">●</span> Lat. &nbsp;'
+                '<span style="color:#9b59b6;">●</span> Raffiche'
+                '</div>'
+            )
+
+        ref_groups = []
+        if has_winter or not has_summer:
+            winter_ref = [
+                ("#e74c3c", "Gelicidio (ghiaccio vitreo)"),
+                ("#e67e22", "Ghiaccio / brina / galaverna"),
+                ("#4834d4", "Neve moderata/forte"),
+                ("#686de0", "Neve debole"),
+                ("#5c6bc0", "Neve al suolo"),
+                ("#0097a7", "Pioggia mista a neve"),
+                ("#f1c40f", "Disgelo gravel (fango)"),
+                ("#8e44ad", "Fango gravel"),
+                ("#1f618d", "Freddo estremo (≤ -10°C)"),
+                ("#2980b9", "Pioggia mod. / freddo intenso"),
+                ("#3498db", "Pioggia debole"),
+                ("#7f8c8d", "Nebbia fitta (< 800m)"),
+                ("#5bc0de", "Fondo bagnato / umido"),
+                ("#2ecc71", "Fondo regolare"),
+            ]
+            ref_groups.append(
+                '<div style="margin-top:5px;font-weight:600;color:#4a5568;">Inverno / freddo</div>'
+                + "".join(_row(c, lbl) for c, lbl in winter_ref)
+            )
+        if has_summer or not has_winter:
+            summer_ref = [
+                ("#800080", "Supercella / estremo"),
+                ("#c0392b", "Temporale severo"),
+                ("#e74c3c", "Rischio colpo di calore"),
+                ("#f39c12", "Stress termico"),
+                ("#d35400", "Vento forte"),
+                ("#8e44ad", "Fango profondo"),
+                ("#2980b9", "Pioggia forte"),
+                ("#3498db", "Pioggia leggera"),
+                ("#2ecc71", "Condizioni ottimali"),
+            ]
+            ref_groups.append(
+                '<div style="margin-top:6px;font-weight:600;color:#4a5568;">Caldo / estate</div>'
+                + "".join(_row(c, lbl) for c, lbl in summer_ref)
+            )
+
+        return (
+            '<div onmousedown="event.stopPropagation();" ondblclick="event.stopPropagation();" '
+            'onwheel="event.stopPropagation();" '
+            'style="position:fixed;bottom:18px;left:10px;z-index:9999;'
+            'background:rgba(255,255,255,0.93);backdrop-filter:blur(4px);'
+            'color:#1f2933;border:1px solid rgba(0,0,0,0.18);border-radius:8px;'
+            'box-shadow:0 2px 8px rgba(0,0,0,0.18);padding:8px 10px;'
+            'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;'
+            'font-size:11.5px;line-height:1.3;max-width:230px;max-height:240px;overflow-y:auto;">'
+            '<div style="font-weight:700;margin-bottom:4px;font-size:12px;">Legenda tracciato</div>'
+            f'{rows_html}{wind_html}'
+            '<details style="margin-top:5px;padding-top:4px;border-top:1px solid rgba(0,0,0,0.12);font-size:10.5px;">'
+            '<summary style="cursor:pointer;color:#4a5568;font-weight:600;">Tutti i colori</summary>'
+            f'{"".join(ref_groups)}'
+            '</details></div>'
+        )
         
     def generate_combined_map(self, exposure_level=3):
         # 1 = Sensibile (soglia più bassa -> segnala anche venti moderati) | 5 = Solo vento forte (soglia più alta)
@@ -1831,15 +1940,45 @@ class WeatherVisualizerPro(WeatherCorePro):
         df_vis = self._apply_right_hand_traffic_offset(self.df, offset_meters=8.0)
 
         weather_layer = folium.FeatureGroup(name=f"🌦️ Traccia Meteo ({CURRENT_MODEL})", show=True)
+        
+        used_legend = {}
+        has_winter_seg = False
+        has_summer_seg = False
 
-        for i, w in enumerate(self.weather_checkpoints):
-            km_start = w["km"]
-            km_end = self.weather_checkpoints[i + 1]["km"] if i + 1 < len(self.weather_checkpoints) else df_vis["cum_dist_km"].iloc[-1]
+        def _record_legend(color, label, priority):
+            key = (color, label)
+            if key not in used_legend or priority > used_legend[key]:
+                used_legend[key] = priority
 
-            segment_df = df_vis[(df_vis["cum_dist_km"] >= km_start) & (df_vis["cum_dist_km"] <= km_end)]
-            if segment_df.empty:
+        cum_arr = df_vis["cum_dist_km"].to_numpy(dtype=float)
+        n_pts = len(df_vis)
+
+        def _resolve_cp_idx(w_item):
+            raw_idx = w_item.get("point_idx")
+            if raw_idx is not None:
+                return max(0, min(int(raw_idx), n_pts - 1))
+            return int(np.argmin(np.abs(cum_arr - float(w_item["km"]))))
+
+        cp_indices = (
+            [_resolve_cp_idx(w_item) for w_item in self.weather_checkpoints]
+            if (n_pts >= 2 and self.weather_checkpoints)
+            else []
+        )
+
+        for i, w in enumerate(self.weather_checkpoints if cp_indices else []):
+            idx_start = cp_indices[i]
+            idx_end = cp_indices[i + 1] if i + 1 < len(cp_indices) else (n_pts - 1)
+            if idx_end <= idx_start:
                 continue
 
+            km_start = w["km"]
+            km_end = (
+                self.weather_checkpoints[i + 1]["km"]
+                if i + 1 < len(self.weather_checkpoints)
+                else float(cum_arr[-1])
+            )
+
+            segment_df = df_vis.iloc[idx_start : idx_end + 1]
             segment_coords = list(zip(segment_df["lat"], segment_df["lon"]))
             line_weight = 8
 
@@ -1866,41 +2005,62 @@ class WeatherVisualizerPro(WeatherCorePro):
                     f"Bagnato Stradale (W_road): {w['w_road_idx']:.2f} | Vento: {w['wind']} km/h<br>"
                     f"<small>{w['alarm_desc']}</small>"
                 )
+                has_winter_seg = True
+                w_code = w.get("winter_code", "")
+                leg_label = MAP_LEGEND_LABELS.get(w_code) or str(condition)
+                leg_prio = max(int(w.get("alarm_severity", 1)), 1) * 10
                 if w.get("gravel_only_ice", False) and "is_gravel" in segment_df.columns:
-                    grp_id = (segment_df["is_gravel"] != segment_df["is_gravel"].shift()).cumsum()
-                    for _, sub_df in segment_df.groupby(grp_id):
-                        is_unpaved = bool(sub_df["is_gravel"].iloc[0])
-                        sub_color = "#e67e22" if is_unpaved else "#5bc0de"
-                        sub_cond = "🟠 GHIACCIO SU STERRATO" if is_unpaved else "💧 FREDDO / UMIDO (Asfalto regolare)"
-                        sub_weight = 8 if is_unpaved else 6
-                        folium.PolyLine(
-                            locations=list(zip(sub_df["lat"], sub_df["lon"])),
-                            color=sub_color,
-                            weight=sub_weight,
-                            opacity=0.9,
-                            tooltip=f"Km {km_start:.1f}: {sub_cond} | Aria: {w['temp']}°C (Perc: {w['apparent_temp']}°C)",
-                            popup=folium.Popup(popup_html, max_width=320),
-                        ).add_to(weather_layer)
+                    g_arr = segment_df["is_gravel"].fillna(False).to_numpy(dtype=bool)
+                    edge_is_gravel = g_arr[:-1] | g_arr[1:]
+                    run_start = 0
+                    for j in range(1, len(edge_is_gravel) + 1):
+                        if j == len(edge_is_gravel) or edge_is_gravel[j] != edge_is_gravel[run_start]:
+                            sub_df = segment_df.iloc[run_start : j + 1]
+                            is_unpaved = bool(edge_is_gravel[run_start])
+                            sub_color = "#e67e22" if is_unpaved else "#5bc0de"
+                            sub_cond = "🟠 GHIACCIO SU STERRATO" if is_unpaved else "💧 FREDDO / UMIDO (Asfalto regolare)"
+                            sub_weight = 8 if is_unpaved else 6
+                            sub_label = "Ghiaccio su sterrato" if is_unpaved else "Freddo / umido (asfalto)"
+                            _record_legend(sub_color, sub_label, 40 if is_unpaved else 15)
+                            folium.PolyLine(
+                                locations=list(zip(sub_df["lat"], sub_df["lon"])),
+                                color=sub_color,
+                                weight=sub_weight,
+                                opacity=0.9,
+                                tooltip=f"Km {km_start:.1f}: {sub_cond} | Aria: {w['temp']}°C (Perc: {w['apparent_temp']}°C)",
+                                popup=folium.Popup(popup_html, max_width=320),
+                            ).add_to(weather_layer)
+                            run_start = j
                     continue
             else:
+                has_summer_seg = True
                 if w["conv_severity"] >= 5:
                     line_color, condition = "#800080", "⚡ SUPERCELLA / ESTREMO"
+                    leg_label, leg_prio = "Supercella / estremo", 60
                 elif w["conv_severity"] == 4:
                     line_color, condition = "#c0392b", "⛈️ TEMPORALE SEVERO"
+                    leg_label, leg_prio = "Temporale severo", 50
                 elif w["alarm_severity"] >= 5:
                     line_color, condition = "#e74c3c", "🔥 RISCHIO COLPO DI CALORE"
+                    leg_label, leg_prio = "Rischio colpo di calore", 50
                 elif w["rain"] > 1.0:
                     line_color, condition = "#2980b9", f"🌧️ PIOGGIA FORTE ({w['rain']}mm)"
+                    leg_label, leg_prio = "Pioggia forte", 40
                 elif w["soil"] > 0.45:
                     line_color, condition = "#8e44ad", f"💩 FANGO PROFONDO (Sat: {w['soil']})"
+                    leg_label, leg_prio = "Fango profondo", 35
                 elif w["wind"] > 25:
                     line_color, condition = "#d35400", f"💨 VENTO FORTE ({w['wind']}km/h)"
+                    leg_label, leg_prio = "Vento forte", 35
                 elif w["alarm_severity"] >= 3:
                     line_color, condition = "#f39c12", "☀️ STRESS TERMICO"
+                    leg_label, leg_prio = "Stress termico", 30
                 elif w["rain"] >= LIGHT_RAIN_MM_H:
                     line_color, condition = "#3498db", f"💧 PIOGGIA LEGGERA ({w['rain']}mm)"
+                    leg_label, leg_prio = "Pioggia leggera", 20
                 else:
                     line_color, condition = "#2ecc71", "🟢 CONDIZIONI OTTIMALI"
+                    leg_label, leg_prio = "Condizioni ottimali", 10
                     line_weight = 6
 
                 popup_html = (
@@ -1909,7 +2069,7 @@ class WeatherVisualizerPro(WeatherCorePro):
                     f"Aria: {w['temp']}°C (Perc: {w['apparent_temp']}°C)<br>"
                     f"Vento: {w['wind']} km/h"
                 )
-
+            _record_legend(line_color, leg_label, leg_prio)
             folium.PolyLine(
                 locations=segment_coords,
                 color=line_color,
@@ -1923,6 +2083,7 @@ class WeatherVisualizerPro(WeatherCorePro):
 
         # Layer Vento (direzione dal vento medio, raffiche trattate come scalare di turbolenza)
         grid_cells = self._generate_hybrid_wind_field(step_bici_km=0.25, step_griglia_meteo=0.02, min_wind_speed=5.0)
+        wind_arrows_drawn = 0
 
         if grid_cells:
             wind_arrow_cluster = plugins.MarkerCluster(
@@ -1951,6 +2112,8 @@ class WeatherVisualizerPro(WeatherCorePro):
 
                 if not (is_headwind or is_crosswind or is_tailwind or is_turbulent_gust):
                     continue
+
+                wind_arrows_drawn += 1
 
                 if is_headwind and is_crosswind:
                     alert_impatto, color = "🔴 Contro-Laterale", "rgba(211, 84, 0, 0.95)"
@@ -2004,7 +2167,8 @@ class WeatherVisualizerPro(WeatherCorePro):
                     tooltip=tooltip_html,
                 ).add_to(wind_arrow_cluster)
 
-            wind_arrow_cluster.add_to(m)
+            if wind_arrows_drawn > 0:
+                wind_arrow_cluster.add_to(m)
 
         # Fontanelle lungo il percorso
         for w_stop in self.parent.smart_water_stops:
@@ -2015,4 +2179,24 @@ class WeatherVisualizerPro(WeatherCorePro):
             ).add_to(m)
 
         folium.LayerControl().add_to(m)
+        valid_bounds = df_vis[["lat", "lon"]].replace([np.inf, -np.inf], np.nan).dropna()
+        if not valid_bounds.empty:
+            lat_min, lat_max = float(valid_bounds["lat"].min()), float(valid_bounds["lat"].max())
+            lon_min, lon_max = float(valid_bounds["lon"].min()), float(valid_bounds["lon"].max())
+            if lat_min == lat_max and lon_min == lon_max:
+                m.location = [lat_min, lon_min]
+                m.options["zoom"] = 14
+            else:
+                m.fit_bounds([[lat_min, lon_min], [lat_max, lon_max]], padding=(35, 35), max_zoom=15)
+
+        legend_items = [
+            key for key, _ in sorted(used_legend.items(), key=lambda kv: (-kv[1], kv[0][1]))
+        ]
+        legend_html = self._build_map_legend_html(
+            legend_items,
+            has_wind_arrows=(wind_arrows_drawn > 0),
+            has_winter=has_winter_seg,
+            has_summer=has_summer_seg,
+        )
+        m.get_root().html.add_child(folium.Element(legend_html))
         return m
