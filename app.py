@@ -1,4 +1,5 @@
 from datetime import date, time
+import html
 import pandas as pd
 import streamlit as st
 from streamlit_folium import st_folium
@@ -49,6 +50,63 @@ def run_weather_analysis(
     plugin.analyze_4d_weather()
     return plugin
 
+def _relative_luminance(rgb: tuple[int, int, int]) -> float:
+    def _channel(c: int) -> float:
+        s = c / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+
+    r, g, b = rgb
+    return 0.2126 * _channel(r) + 0.7152 * _channel(g) + 0.0722 * _channel(b)
+
+
+def render_worst_scenario_box(briefing: dict) -> None:
+    fallback_colors = {
+        "error": "#e74c3c",
+        "warning": "#e67e22",
+        "success": "#2ecc71",
+        "info": "#3498db",
+    }
+    raw_hex = str(
+        briefing.get("banner_color")
+        or fallback_colors.get(briefing.get("banner_type"), "#3498db")
+    ).strip().lstrip("#")
+
+    r, g, b = 52, 152, 219  # fallback #3498db se il codice fosse invalido
+    if len(raw_hex) == 6:
+        try:
+            r, g, b = int(raw_hex[0:2], 16), int(raw_hex[2:4], 16), int(raw_hex[4:6], 16)
+        except ValueError:
+            pass
+
+    # Su sfondo chiaro i toni più luminosi (giallo, ciano, verde, ambra) perdono stacco sul bordo:
+    # scuri solo il contorno del 20%, mantenendo il riempimento fedelissimo alla palette mappa.
+    if _relative_luminance((r, g, b)) > 0.40:
+        br, bg, bb = (int(round(c * 0.80)) for c in (r, g, b))
+    else:
+        br, bg, bb = r, g, b
+
+    headline = str(briefing.get("headline", "")).strip()
+    if " — " in headline:
+        title, detail = headline.split(" — ", 1)
+        body_html = f"<strong>{html.escape(title)}</strong> — {html.escape(detail)}"
+    else:
+        body_html = f"<strong>{html.escape(headline)}</strong>"
+
+    # Stringa HTML su una riga (zero indentazione) per evitare artefatti <pre><code> del parser Markdown
+    banner_html = (
+        f'<div style="'
+        f'background-color: rgba({r}, {g}, {b}, 0.14);'
+        f'border: 1px solid rgba({br}, {bg}, {bb}, 0.35);'
+        f'border-left: 6px solid rgb({br}, {bg}, {bb});'
+        f'border-radius: 8px;'
+        f'padding: 14px 16px;'
+        f'margin: 0 0 1rem 0;'
+        f'color: inherit;'
+        f'font-size: 0.98rem;'
+        f'line-height: 1.45;'
+        f'">{body_html}</div>'
+    )
+    st.markdown(banner_html, unsafe_allow_html=True)
 
 # --- BARRA LATERALE ---
 with st.sidebar:
@@ -186,8 +244,7 @@ if st.session_state.get("ready"):
     stats = plugin.parent.terrain_summary
 
     # 1. BANNER PRINCIPALE DI SICUREZZA
-    banner_fn = getattr(st, briefing["banner_type"], st.info)
-    banner_fn(briefing["headline"])
+    render_worst_scenario_box(briefing)
 
     # 2. SCHEDE SINTETICHE PER CHI PEDALA (zero freccette ↑)
     m1, m2, m3, m4 = st.columns(4)
