@@ -1252,7 +1252,10 @@ class WeatherCorePro:
                 gravel_only_val = False
                 winter_code = "SUMMER_MODE"
                 map_color, map_condition = None, None
-            if rain_liquid is None or (
+            if (
+                rain_liquid is None
+                and not (snowfall_cm > 0.0 and wcode_val in (SNOW_MODERATE_CODES | SNOW_LIGHT_CODES))
+            ) or (
                 rain_liquid == 0.0
                 and snowfall_cm <= 0.0
                 and wcode_val in PRECIP_RAIN_FALLBACK_CODES
@@ -1762,8 +1765,8 @@ class WeatherVisualizerPro(WeatherCorePro):
         return out
         
     def generate_combined_map(self, exposure_level=3):
-        # 1 = Riparato (soglia più alta -> filtra brezze) | 5 = Esposto (soglia più bassa -> segnala anche venti moderati)
-        scale_factor = 1.0 - (exposure_level - 3) * 0.15
+        # 1 = Sensibile (soglia più bassa -> segnala anche venti moderati) | 5 = Solo vento forte (soglia più alta)
+        scale_factor = 1.0 + (exposure_level - 3) * 0.15
         t_head = 11.0 * scale_factor
         t_tail = -10.0 * scale_factor
         t_cross = 14.0 * scale_factor
