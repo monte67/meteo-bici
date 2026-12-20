@@ -1,3 +1,4 @@
+import streamlit.components.v1 as components
 from datetime import date, time
 import html
 import pandas as pd
@@ -320,12 +321,10 @@ if st.session_state.get("ready"):
         "Fai zoom per esplodere i vettori vento."
     )
     mappa = plugin.generate_combined_map(exposure_level=soglia_vento)
-    st_folium(
-        mappa,
-        key=f"map_{uploaded_gpx.name}_{soglia_vento}",
-        use_container_width=True,
+    components.html(
+        mappa.get_root().render(),
         height=540,
-        returned_objects=[],
+        scrolling=False,
     )
 
     # 5. SEZIONE AVANZATA NASCOSTA PER I PIÙ ESPERTI
