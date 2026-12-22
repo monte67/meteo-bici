@@ -1,3 +1,5 @@
+import threading
+import time as pytime
 import hashlib
 from pathlib import Path
 import weather_core
@@ -42,21 +44,47 @@ CACHE_VERSION = _compute_cache_version()
 class OverpassUnavailableError(RuntimeError):
     pass
 
+OVERPASS_COOLDOWN_SEC = 90.0
 
-@st.cache_data(ttl=3600, max_entries=25, show_spinner=False)
-def run_terrain_analysis(gpx_bytes: bytes, cache_ver: str):
-    analyzer = RaceEngineerAnalyzer(gpx_bytes)
+
+@st.cache_resource(show_spinner=False)
+def _get_overpass_circuit_breaker() -> dict:
+    # Stato globale minimo: solo timestamp monotonic di pausa e lock (mai dati utente)
+    return {"down_until": 0.0, "lock": threading.Lock()}
+
+
+def _overpass_cooldown_remaining() -> float:
+    state = _get_overpass_circuit_breaker()
+    with state["lock"]:
+        return max(0.0, state["down_until"] - pytime.monotonic())
+
+
+def _trip_overpass_cooldown(seconds: float = OVERPASS_COOLDOWN_SEC) -> None:
+    state = _get_overpass_circuit_breaker()
+    with state["lock"]:
+        now = pytime.monotonic()
+        # Se c'è già una pausa attiva, non la sposta in avanti all'infinito
+        if now >= state["down_until"]:
+            state["down_until"] = now + seconds
+
+
+@st.cache_data(ttl=12 * 3600, max_entries=80, show_spinner=False)
+def run_terrain_analysis(gpx_hash: str, _gpx_bytes: bytes, cache_ver: str):
+    if _overpass_cooldown_remaining() > 0:
+        raise OverpassUnavailableError("OpenStreetMap Overpass in pausa temporanea.")
+    analyzer = RaceEngineerAnalyzer(_gpx_bytes)
     analyzer.analyze_data()
     if not analyzer.overpass_ok:
+        _trip_overpass_cooldown()
         raise OverpassUnavailableError("OpenStreetMap Overpass non disponibile.")
     calc = RaceEngineerCalculator(analyzer.terrain_summary)
     calc.calculate()
     return analyzer, calc.recommendation
 
 
-@st.cache_data(ttl=1800, max_entries=25, show_spinner=False)
+@st.cache_data(ttl=1800, max_entries=60, show_spinner=False)
 def run_weather_analysis(
-    gpx_bytes: bytes,
+    gpx_hash: str,
     date_str: str,
     time_str: str,
     avg_speed_kmh: float,
@@ -191,19 +219,22 @@ with st.sidebar:
 if uploaded_gpx is None:
     st.session_state["ready"] = False
     st.session_state["loaded_gpx_id"] = None
+    st.session_state.pop("applied_params", None)
     st.session_state.pop("osm_fallback_gpx_id", None)
     st.session_state.pop("osm_fallback_data", None)
     st.info("👈 Carica un file **.GPX** nella barra laterale per iniziare l'analisi del percorso.")
     st.stop()
 
 gpx_bytes = uploaded_gpx.getvalue()
-gpx_id = f"{uploaded_gpx.name}_{len(gpx_bytes)}"
+gpx_hash = hashlib.sha256(gpx_bytes).hexdigest()
+gpx_id = f"{uploaded_gpx.name}_{gpx_hash[:12]}"
 fallback_key = f"{gpx_id}_{CACHE_VERSION}"
 
 # Se viene caricato un nuovo file GPX, resta in attesa finché non viene premuto il pulsante
 if st.session_state.get("loaded_gpx_id") != gpx_id:
     st.session_state["loaded_gpx_id"] = gpx_id
     st.session_state["ready"] = False
+    st.session_state.pop("applied_params", None)
     st.session_state.pop("osm_fallback_gpx_id", None)
     st.session_state.pop("osm_fallback_data", None)
 
@@ -213,7 +244,14 @@ if analizza_btn:
     st.session_state.pop("osm_fallback_data", None)
     st.session_state["ready"] = True
 
-if not st.session_state.get("ready"):
+current_params = {
+    "date_str": str(data_partenza),
+    "time_str": ora_partenza.strftime("%H:%M"),
+    "avg_speed_kmh": float(ritmo_kmh),
+}
+params_to_run = current_params if analizza_btn else st.session_state.get("applied_params")
+
+if not st.session_state.get("ready") or not params_to_run:
     st.info(
         f"📂 Traccia **{uploaded_gpx.name}** caricata. Imposta data, ora e parametri nella barra laterale, "
         "poi premi **🚀 Analizza Percorso** per avviare il calcolo."
@@ -228,11 +266,13 @@ if st.session_state.get("ready"):
             else:
                 try:
                     analyzer, rec = run_terrain_analysis(
-                        gpx_bytes=gpx_bytes,
+                        gpx_hash=gpx_hash,
+                        _gpx_bytes=gpx_bytes,
                         cache_ver=CACHE_VERSION,
                     )
                 except OverpassUnavailableError:
                     analyzer = RaceEngineerAnalyzer(gpx_bytes)
+                    analyzer.overpass_ok = False
                     calc = RaceEngineerCalculator(analyzer.terrain_summary)
                     calc.calculate()
                     rec = calc.recommendation
@@ -240,15 +280,16 @@ if st.session_state.get("ready"):
                     st.session_state["osm_fallback_data"] = (analyzer, rec)
 
             plugin = run_weather_analysis(
-                gpx_bytes=gpx_bytes,
-                date_str=str(data_partenza),
-                time_str=ora_partenza.strftime("%H:%M"),
-                avg_speed_kmh=float(ritmo_kmh),
+                gpx_hash=gpx_hash,
+                date_str=params_to_run["date_str"],
+                time_str=params_to_run["time_str"],
+                avg_speed_kmh=params_to_run["avg_speed_kmh"],
                 osm_ok=analyzer.overpass_ok,
                 cache_ver=CACHE_VERSION,
                 _analyzer=analyzer,
                 _rec=rec,
             )
+            st.session_state["applied_params"] = dict(params_to_run)
         except Exception as exc:
             st.error(f"Errore durante l'elaborazione dei dati meteo/GPX: {exc}")
             st.stop()
@@ -257,12 +298,28 @@ if st.session_state.get("ready"):
 
     # Avviso esplicito se i server OpenStreetMap non hanno restituito dati
     if not osm_ok:
+        wait_s = int(round(_overpass_cooldown_remaining()))
+        retry_hint = (
+            f" Nuovo tentativo automatico possibile tra circa **{wait_s} s**."
+            if wait_s > 0
+            else " Premi **Analizza Percorso** nella barra laterale per riprovare."
+        )
         st.warning(
             "⚠️ **Server cartografici OpenStreetMap temporaneamente non disponibili:** il rilevamento automatico dello sterrato "
-            "non è riuscito (il fondo viene mostrato come asfalto neutro). Le previsioni meteo e la compensazione termica restano attive; "
-            "premi **Analizza Percorso** nella barra laterale per riprovare."
+            "non è riuscito (il fondo viene mostrato come asfalto neutro). Le previsioni meteo e la compensazione termica restano attive."
+            f"{retry_hint}"
         )
 
+    applied_params = st.session_state["applied_params"]
+    if current_params != applied_params:
+        st.info(
+            f"🔄 **Parametri modificati in attesa di ricalcolo:** i risultati mostrati sono riferiti a "
+            f"**{applied_params['date_str']}** alle **{applied_params['time_str']}** "
+            f"(passo **{applied_params['avg_speed_kmh']:.0f} km/h**). "
+            "Premi **🚀 Analizza Percorso** nella barra laterale per aggiornare la previsione "
+            "*(temperatura di gonfiaggio e soglia vento si aggiornano invece in tempo reale)*."
+        )
+    
     # Aggiorna la temperatura di gonfiaggio in tempo reale senza rifare chiamate API
     plugin.pump_temp_c = float(temp_casa)
     phys = plugin.calculate_physics()
