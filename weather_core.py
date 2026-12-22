@@ -1830,7 +1830,48 @@ class WeatherVisualizerPro(WeatherCorePro):
         return out
 
     @staticmethod
-    def _build_map_legend_html(legend_items, has_wind_arrows=False, has_winter=False, has_summer=False):
+    def _decimate_coords(coords, min_step_m=18.0, decimals=5):
+        """Riduce la densità dei vertici delle PolyLine e arrotonda a ~1.1 m.
+
+        Preserva sempre primo e ultimo punto con lo stesso arrotondamento,
+        evitando qualsiasi gap tra tratti meteo consecutivi o sotto-tratti
+        asfalto/sterrato in modalità gravel_only_ice.
+        """
+        if not coords:
+            return []
+
+        def _fmt(pt):
+            lat, lon = float(pt[0]), float(pt[1])
+            return (round(lat, decimals), round(lon, decimals)) if decimals is not None else (lat, lon)
+
+        if min_step_m <= 0 or len(coords) <= 2:
+            return [_fmt(pt) for pt in coords]
+
+        cos_lat = math.cos(math.radians(float(coords[0][0])))
+        first_lat, first_lon = float(coords[0][0]), float(coords[0][1])
+        kept = [_fmt((first_lat, first_lon))]
+        last_lat, last_lon = first_lat, first_lon
+        step_sq = min_step_m * min_step_m
+
+        for pt in coords[1:-1]:
+            lat, lon = float(pt[0]), float(pt[1])
+            dy = (lat - last_lat) * 111_320.0
+            dx = (lon - last_lon) * 111_320.0 * cos_lat
+            if dx * dx + dy * dy >= step_sq:
+                kept.append(_fmt((lat, lon)))
+                last_lat, last_lon = lat, lon
+
+        kept.append(_fmt(coords[-1]))
+        return kept
+
+    @staticmethod
+    def _build_map_legend_html(
+        legend_items,
+        has_wind_arrows=False,
+        has_winter=False,
+        has_summer=False,
+        compact=False,
+    ):
         """Costruisce la legenda HTML fissa in basso a sinistra per la mappa Folium."""
         def _row(color, label):
             return (
@@ -1896,9 +1937,37 @@ class WeatherVisualizerPro(WeatherCorePro):
                 + "".join(_row(c, lbl) for c, lbl in summer_ref)
             )
 
-        return (
-            '<div onmousedown="event.stopPropagation();" ondblclick="event.stopPropagation();" '
+        details_all_colors = (
+            '<details style="margin-top:5px;padding-top:4px;border-top:1px solid rgba(0,0,0,0.12);font-size:10.5px;">'
+            '<summary style="cursor:pointer;color:#4a5568;font-weight:600;">Tutti i colori</summary>'
+            f'{"".join(ref_groups)}'
+            '</details>'
+        )
+
+        event_guards = (
+            'onmousedown="event.stopPropagation();" ondblclick="event.stopPropagation();" '
             'onwheel="event.stopPropagation();" '
+            'ontouchstart="event.stopPropagation();" ontouchmove="event.stopPropagation();"'
+        )
+
+        if compact:
+            return (
+                f'<div {event_guards} '
+                'style="position:fixed;bottom:12px;left:8px;z-index:9999;'
+                'background:rgba(255,255,255,0.93);backdrop-filter:blur(4px);'
+                'color:#1f2933;border:1px solid rgba(0,0,0,0.18);border-radius:8px;'
+                'box-shadow:0 2px 8px rgba(0,0,0,0.18);padding:6px 8px;'
+                'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;'
+                'font-size:10.5px;line-height:1.3;max-width:185px;max-height:145px;overflow-y:auto;">'
+                '<details style="margin:0;">'
+                '<summary style="cursor:pointer;font-weight:700;font-size:11px;list-style:none;">'
+                '▾ Legenda</summary>'
+                f'<div style="margin-top:4px;">{rows_html}{wind_html}{details_all_colors}</div>'
+                '</details></div>'
+            )
+
+        return (
+            f'<div {event_guards} '
             'style="position:fixed;bottom:18px;left:10px;z-index:9999;'
             'background:rgba(255,255,255,0.93);backdrop-filter:blur(4px);'
             'color:#1f2933;border:1px solid rgba(0,0,0,0.18);border-radius:8px;'
@@ -1906,14 +1975,16 @@ class WeatherVisualizerPro(WeatherCorePro):
             'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;'
             'font-size:11.5px;line-height:1.3;max-width:230px;max-height:240px;overflow-y:auto;">'
             '<div style="font-weight:700;margin-bottom:4px;font-size:12px;">Legenda tracciato</div>'
-            f'{rows_html}{wind_html}'
-            '<details style="margin-top:5px;padding-top:4px;border-top:1px solid rgba(0,0,0,0.12);font-size:10.5px;">'
-            '<summary style="cursor:pointer;color:#4a5568;font-weight:600;">Tutti i colori</summary>'
-            f'{"".join(ref_groups)}'
-            '</details></div>'
+            f'{rows_html}{wind_html}{details_all_colors}</div>'
         )
         
-    def generate_combined_map(self, exposure_level=3):
+    def generate_combined_map(
+        self,
+        exposure_level=3,
+        decimate_step_m=0.0,
+        wind_step_km=0.25,
+        compact_legend=False,
+    ):
         # 1 = Sensibile (soglia più bassa -> segnala anche venti moderati) | 5 = Solo vento forte (soglia più alta)
         scale_factor = 1.0 + (exposure_level - 3) * 0.15
         t_head = 11.0 * scale_factor
@@ -1923,7 +1994,7 @@ class WeatherVisualizerPro(WeatherCorePro):
         start_lat = self.df.iloc[0]["lat"]
         start_lon = self.df.iloc[0]["lon"]
 
-        m = folium.Map(location=[start_lat, start_lon], zoom_start=11, tiles="CartoDB positron")
+        m = folium.Map(location=[start_lat, start_lon], zoom_start=11, tiles="CartoDB positron", prefer_canvas=True,)
 
         folium.TileLayer(
             tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
@@ -2022,8 +2093,12 @@ class WeatherVisualizerPro(WeatherCorePro):
                             sub_weight = 8 if is_unpaved else 6
                             sub_label = "Ghiaccio su sterrato" if is_unpaved else "Freddo / umido (asfalto)"
                             _record_legend(sub_color, sub_label, 40 if is_unpaved else 15)
+                            sub_coords = self._decimate_coords(
+                             list(zip(sub_df["lat"], sub_df["lon"])),
+                             min_step_m=decimate_step_m,
+                            )
                             folium.PolyLine(
-                                locations=list(zip(sub_df["lat"], sub_df["lon"])),
+                                locations=sub_coords,
                                 color=sub_color,
                                 weight=sub_weight,
                                 opacity=0.9,
@@ -2070,6 +2145,7 @@ class WeatherVisualizerPro(WeatherCorePro):
                     f"Vento: {w['wind']} km/h"
                 )
             _record_legend(line_color, leg_label, leg_prio)
+            segment_coords = self._decimate_coords(segment_coords, min_step_m=decimate_step_m)
             folium.PolyLine(
                 locations=segment_coords,
                 color=line_color,
@@ -2082,7 +2158,7 @@ class WeatherVisualizerPro(WeatherCorePro):
         weather_layer.add_to(m)
 
         # Layer Vento (direzione dal vento medio, raffiche trattate come scalare di turbolenza)
-        grid_cells = self._generate_hybrid_wind_field(step_bici_km=0.25, step_griglia_meteo=0.02, min_wind_speed=5.0)
+        grid_cells = self._generate_hybrid_wind_field(step_bici_km=wind_step_km, step_griglia_meteo=0.02, min_wind_speed=5.0)
         wind_arrows_drawn = 0
 
         if grid_cells:
@@ -2197,6 +2273,7 @@ class WeatherVisualizerPro(WeatherCorePro):
             has_wind_arrows=(wind_arrows_drawn > 0),
             has_winter=has_winter_seg,
             has_summer=has_summer_seg,
+            compact=compact_legend,
         )
         m.get_root().html.add_child(folium.Element(legend_html))
         return m
