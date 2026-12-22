@@ -1,3 +1,6 @@
+import hashlib
+from pathlib import Path
+import weather_core
 import streamlit.components.v1 as components
 from datetime import date, time
 import html
@@ -20,13 +23,28 @@ st.set_page_config(
 st.title("🚴 Analisi Meteo, Fondo e Gomme")
 st.caption("Previsione microclimatica ad alta risoluzione (ICON-2I 2.2 km) lungo la tua traccia GPX.")
 
+# Alza CACHE_SCHEMA ("v2", "v3"...) solo se cambi logica in app.py
+# che altera il risultato salvato in cache senza modificare weather_core.py
+CACHE_SCHEMA = "v1"
+
+
+def _compute_cache_version() -> str:
+    try:
+        # Hashing dei byte del file (non del timestamp): identico su PC, server e Cloud
+        digest = hashlib.sha256(Path(weather_core.__file__).read_bytes()).hexdigest()[:12]
+    except (OSError, TypeError, AttributeError):
+        digest = "static"
+    return f"{CACHE_SCHEMA}-{digest}"
+
+
+CACHE_VERSION = _compute_cache_version()
 
 class OverpassUnavailableError(RuntimeError):
     pass
 
 
 @st.cache_data(ttl=3600, max_entries=25, show_spinner=False)
-def run_terrain_analysis(gpx_bytes: bytes):
+def run_terrain_analysis(gpx_bytes: bytes, cache_ver: str):
     analyzer = RaceEngineerAnalyzer(gpx_bytes)
     analyzer.analyze_data()
     if not analyzer.overpass_ok:
@@ -43,6 +61,7 @@ def run_weather_analysis(
     time_str: str,
     avg_speed_kmh: float,
     osm_ok: bool,
+    cache_ver: str,
     _analyzer,
     _rec,
 ):
@@ -166,6 +185,7 @@ with st.sidebar:
         use_container_width=True,
         help="Avvia l'analisi del percorso. I risultati restano in cache; se OpenStreetMap era offline, riprova automaticamente.",
     )
+    st.caption(f"Build cache: `{CACHE_VERSION}`")
 
 # --- CONTENUTO PRINCIPALE ---
 if uploaded_gpx is None:
@@ -178,6 +198,7 @@ if uploaded_gpx is None:
 
 gpx_bytes = uploaded_gpx.getvalue()
 gpx_id = f"{uploaded_gpx.name}_{len(gpx_bytes)}"
+fallback_key = f"{gpx_id}_{CACHE_VERSION}"
 
 # Se viene caricato un nuovo file GPX, resta in attesa finché non viene premuto il pulsante
 if st.session_state.get("loaded_gpx_id") != gpx_id:
@@ -202,17 +223,20 @@ if not st.session_state.get("ready"):
 if st.session_state.get("ready"):
     with st.spinner("Analisi fondo stradale (OpenStreetMap) e previsione 4D (ICON-2I 2.2 km)..."):
         try:
-            if st.session_state.get("osm_fallback_gpx_id") == gpx_id:
+            if st.session_state.get("osm_fallback_gpx_id") == fallback_key:
                 analyzer, rec = st.session_state["osm_fallback_data"]
             else:
                 try:
-                    analyzer, rec = run_terrain_analysis(gpx_bytes=gpx_bytes)
+                    analyzer, rec = run_terrain_analysis(
+                        gpx_bytes=gpx_bytes,
+                        cache_ver=CACHE_VERSION,
+                    )
                 except OverpassUnavailableError:
                     analyzer = RaceEngineerAnalyzer(gpx_bytes)
                     calc = RaceEngineerCalculator(analyzer.terrain_summary)
                     calc.calculate()
                     rec = calc.recommendation
-                    st.session_state["osm_fallback_gpx_id"] = gpx_id
+                    st.session_state["osm_fallback_gpx_id"] = fallback_key
                     st.session_state["osm_fallback_data"] = (analyzer, rec)
 
             plugin = run_weather_analysis(
@@ -221,6 +245,7 @@ if st.session_state.get("ready"):
                 time_str=ora_partenza.strftime("%H:%M"),
                 avg_speed_kmh=float(ritmo_kmh),
                 osm_ok=analyzer.overpass_ok,
+                cache_ver=CACHE_VERSION,
                 _analyzer=analyzer,
                 _rec=rec,
             )
