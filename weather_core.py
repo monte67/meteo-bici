@@ -39,11 +39,11 @@ WATER_SEARCH_RADIUS_M = 500.0
 OVERPASS_CHUNK_BASE_KM = 7.0
 OVERPASS_MAX_BBOXES = 25
 OVERPASS_BBOX_MARGIN_DEG = 0.002
-OVERPASS_SERVER_TIMEOUT_S = 25
-OVERPASS_CONNECT_TIMEOUT_S = 5.0
-OVERPASS_READ_TIMEOUT_S = 25.0
-OVERPASS_TOTAL_BUDGET_S = 40.0
-OVERPASS_MIN_REMAINING_S = 6.0
+OVERPASS_SERVER_TIMEOUT_S = 17
+OVERPASS_CONNECT_TIMEOUT_S = 3.5
+OVERPASS_READ_TIMEOUT_S = 20.0
+OVERPASS_TOTAL_BUDGET_S = 80.0
+OVERPASS_MIN_REMAINING_S = 8.0
 
 CURRENT_MODEL = "ICON-2I Primary (2.2km) + Fallback D2/Globale"
 MIN_ABSOLUTE_PRESSURE_BAR = 1.80
@@ -667,13 +667,7 @@ class RaceEngineerAnalyzer:
             )
             query_elements.append(f'node["amenity"="drinking_water"]{bbox};')
 
-        query = f"""
-        [out:json][timeout:{OVERPASS_SERVER_TIMEOUT_S}];
-        (
-          {"".join(query_elements)}
-        );
-        out geom;
-        """
+        query_body = "".join(query_elements)
 
         overpass_urls = [
             "https://overpass-api.de/api/interpreter",
@@ -691,8 +685,9 @@ class RaceEngineerAnalyzer:
         data = None
         errors = []
         deadline = time.monotonic() + OVERPASS_TOTAL_BUDGET_S
+        n_mirrors = len(overpass_urls)
 
-        for url in overpass_urls:
+        for idx, url in enumerate(overpass_urls):
             remaining = deadline - time.monotonic()
             if remaining < OVERPASS_MIN_REMAINING_S:
                 errors.append(
@@ -701,8 +696,22 @@ class RaceEngineerAnalyzer:
                 )
                 break
 
-            connect_t = min(OVERPASS_CONNECT_TIMEOUT_S, remaining * 0.25)
-            read_t = min(OVERPASS_READ_TIMEOUT_S, remaining - connect_t)
+            mirrors_left = n_mirrors - idx
+            attempt_budget = min(
+                OVERPASS_CONNECT_TIMEOUT_S + OVERPASS_READ_TIMEOUT_S,
+                max(OVERPASS_MIN_REMAINING_S, remaining / mirrors_left),
+            )
+            connect_t = min(OVERPASS_CONNECT_TIMEOUT_S, attempt_budget * 0.25)
+            read_t = min(OVERPASS_READ_TIMEOUT_S, attempt_budget - connect_t)
+            server_t = max(5, min(OVERPASS_SERVER_TIMEOUT_S, int(read_t) - 3))
+
+            query = f"""
+            [out:json][timeout:{server_t}];
+            (
+              {query_body}
+            );
+            out geom;
+            """
 
             try:
                 response = requests.post(
@@ -735,7 +744,9 @@ class RaceEngineerAnalyzer:
                 self.overpass_ok = True
                 break
             except (requests.RequestException, ValueError) as exc:
-                errors.append(f"{url}: {exc}")
+                errors.append(
+                    f"{url} (conn={connect_t:.1f}s, read={read_t:.1f}s, srv={server_t}s): {exc}"
+                )
                 continue
 
         if not data:
