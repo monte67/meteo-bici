@@ -299,7 +299,10 @@ def _reset_gpx_session() -> None:
 # --- CONTENUTO PRINCIPALE ---
 if uploaded_gpx is None:
     _reset_gpx_session()
-    st.info("👈 Carica un file **.GPX** nella barra laterale per iniziare l'analisi del percorso.")
+    if _is_mobile_client():
+        st.info("Apri il menu in alto a sinistra (`>>`) per caricare il tuo file **.GPX** e iniziare l'analisi.")
+    else:
+        st.info("👈 Carica un file **.GPX** nella barra laterale per iniziare l'analisi del percorso.")
     st.stop()
 
 if uploaded_gpx.size == 0:
@@ -429,16 +432,17 @@ if st.session_state.get("ready"):
         )
 
     applied_params = st.session_state["applied_params"]
+    applied_date_it = date.fromisoformat(applied_params["date_str"]).strftime("%d/%m/%Y")
     if current_params is None:
         st.warning(
             f"⚠️ Data o ora mancanti o fuori intervallo nella barra laterale "
-            f"(i risultati mostrati sono ancora riferiti a **{applied_params['date_str']}** "
+            f"(i risultati mostrati sono ancora riferiti a **{applied_date_it}** "
             f"alle **{applied_params['time_str']}**)."
         )
     elif current_params != applied_params:
         st.info(
             f"🔄 **Parametri modificati in attesa di ricalcolo:** i risultati mostrati sono riferiti a "
-            f"**{applied_params['date_str']}** alle **{applied_params['time_str']}** "
+            f"**{applied_date_it}** alle **{applied_params['time_str']}** "
             f"(passo **{applied_params['avg_speed_kmh']:.0f} km/h**). "
             "Premi **🚀 Analizza Percorso** nella barra laterale per aggiornare la previsione "
             "*(temperatura di gonfiaggio, soglia vento e modalità mobile si aggiornano invece in tempo reale)*."
@@ -452,6 +456,10 @@ if st.session_state.get("ready"):
 
     # 1. BANNER PRINCIPALE DI SICUREZZA
     render_worst_scenario_box(briefing)
+    st.caption(
+    "ℹ️ Stima basata su modelli meteo: non sostituisce l'osservazione diretta "
+    "di asfalto, ponti, tratti in ombra e pozzanghere."
+    )
 
     # 2. SCHEDE SINTETICHE PER CHI PEDALA (zero freccette ↑)
     m1, m2, m3, m4 = st.columns(4)
