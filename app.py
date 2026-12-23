@@ -387,6 +387,8 @@ if st.session_state.get("ready"):
                 except OverpassUnavailableError:
                     analyzer = RaceEngineerAnalyzer(gpx_bytes)
                     analyzer.overpass_ok = False
+                    if not analyzer.has_elevation:
+                        analyzer._backfill_elevation_from_dem()
                     calc = RaceEngineerCalculator(analyzer.terrain_summary)
                     calc.calculate()
                     rec = calc.recommendation
@@ -466,9 +468,12 @@ if st.session_state.get("ready"):
 
     with m1:
         with st.container(border=True):
+            has_ele = getattr(plugin.parent, "has_elevation", True)
+            ele_source = getattr(plugin.parent, "elevation_source", "gpx")
+            elev_lbl = f"{stats['elev_gain_m']} m+" if has_ele else "D+ N/D"
             st.metric(
                 "Percorso & Dislivello",
-                f"{stats['total_km']:.1f} km · {stats['elev_gain_m']} m+",
+                f"{stats['total_km']:.1f} km · {elev_lbl}",
             )
             if not osm_ok:
                 st.caption("Fondo: N/D (OSM offline)")
@@ -476,6 +481,10 @@ if st.session_state.get("ready"):
                 st.caption(f"Fondo: {stats['pct_gravel']:.0f}% sterrato")
             else:
                 st.caption("Fondo: 100% asfalto")
+            if ele_source == "dem":
+                st.caption("Quota stimata da modello terreno")
+            elif not has_ele:
+                st.caption("GPX senza dati di altimetria")
 
     with m2:
         with st.container(border=True):
