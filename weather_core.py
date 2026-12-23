@@ -358,7 +358,10 @@ class RaceEngineerAnalyzer:
                     self.gpx = gpxpy.parse(f)
         except Exception as exc:
             raise ValueError("Il file caricato non è un GPX valido o risulta danneggiato.") from exc
+        self.has_elevation = False
+        self.elevation_source = "none"
 
+        
         self.df = self._parse_gpx()
         self.gpx = None
         total_dist = self.df["dist_m"].sum() / 1000 if "dist_m" in self.df.columns else 0.0
@@ -473,10 +476,14 @@ class RaceEngineerAnalyzer:
         ele_raw = pd.to_numeric(df["ele"], errors="coerce").to_numpy(dtype=float)
         valid = np.isfinite(ele_raw)
         if valid.any():
+            self.has_elevation = True
+            self.elevation_source = "gpx"
             missing = ~valid
             if missing.any():
                 ele_raw[missing] = np.interp(cum_dist_m[missing], cum_dist_m[valid], ele_raw[valid])
         else:
+            self.has_elevation = False
+            self.elevation_source = "none"
             ele_raw = np.zeros(len(ele_raw), dtype=float)
         df["ele"] = ele_raw
         df["ele_smooth"] = self._smooth_ele_by_distance(ele_raw, cum_dist_m, half_window_m=50.0, passes=2)
@@ -529,10 +536,71 @@ class RaceEngineerAnalyzer:
             return 2
         return 2
 
+    def _backfill_elevation_from_dem(self, max_samples=250, min_step_m=100.0, chunk_size=50):
+        """Ricostruisce ele/ele_smooth/gradient tramite Open-Meteo /v1/elevation se mancano tag <ele>."""
+        if self.has_elevation or self.df.empty:
+            return False
+
+        cum_m = self.df["cum_dist_km"].to_numpy(dtype=float) * 1000.0
+        total_m = float(cum_m[-1])
+        if total_m <= 0.0:
+            return False
+
+        step_m = max(min_step_m, total_m / max_samples)
+        sample_dists = np.arange(0.0, total_m, step_m)
+        if len(sample_dists) == 0 or (total_m - sample_dists[-1]) > 1.0:
+            sample_dists = np.append(sample_dists, total_m)
+
+        lats_s = np.interp(sample_dists, cum_m, self.df["lat"].to_numpy(dtype=float))
+        lons_s = np.interp(sample_dists, cum_m, self.df["lon"].to_numpy(dtype=float))
+
+        elevs_s = []
+        url = "https://api.open-meteo.com/v1/elevation"
+        for start in range(0, len(sample_dists), chunk_size):
+            end = min(start + chunk_size, len(sample_dists))
+            params = {
+                "latitude": ",".join(f"{x:.5f}" for x in lats_s[start:end]),
+                "longitude": ",".join(f"{x:.5f}" for x in lons_s[start:end]),
+            }
+            try:
+                resp = requests.get(url, params=params, timeout=8)
+                if resp.status_code != 200:
+                    return False
+                payload = resp.json()
+                chunk_ele = payload.get("elevation") if isinstance(payload, dict) else None
+                if not isinstance(chunk_ele, list) or len(chunk_ele) != (end - start):
+                    return False
+                elevs_s.extend(float(v) if v is not None else np.nan for v in chunk_ele)
+            except (requests.RequestException, ValueError, TypeError):
+                return False
+
+        elevs_arr = np.asarray(elevs_s, dtype=float)
+        valid = np.isfinite(elevs_arr)
+        if not valid.any():
+            return False
+        if not valid.all():
+            elevs_arr[~valid] = np.interp(sample_dists[~valid], sample_dists[valid], elevs_arr[valid])
+
+        ele_full = np.interp(cum_m, sample_dists, elevs_arr)
+        self.df["ele"] = ele_full
+        self.df["ele_smooth"] = self._smooth_ele_by_distance(ele_full, cum_m, half_window_m=50.0, passes=2)
+        self.df["gradient"] = (
+            self._compute_slope_by_distance(self.df["ele_smooth"].to_numpy(dtype=float), cum_m, half_span_m=25.0)
+            * 100.0
+        )
+        self.terrain_summary["elev_gain_m"] = self._compute_elev_gain()
+        self.has_elevation = True
+        self.elevation_source = "dem"
+        return True
+
     def analyze_data(self):
         if self.df.empty:
             return
 
+        # Se il GPX non ha tag <ele>, prova a ricostruire le quote dal DEM prima di analizzare il fondo
+        if not self.has_elevation:
+            self._backfill_elevation_from_dem()
+            
         self.overpass_ok = False
         self.overpass_error = None
         self.all_water_nodes = []
@@ -1149,7 +1217,8 @@ class WeatherCorePro:
             if r_conv.status_code == 200:
                 data_list_conv = r_conv.json() if isinstance(r_conv.json(), list) else [r_conv.json()]
 
-
+        pump_ele_updated = False
+        
         for i in range(len(data_list_base)):
             km = checkpoint_kms[i]
             target = target_datetimes[i]
@@ -1223,7 +1292,15 @@ class WeatherCorePro:
                 cape, cin, lifted_index, cape_origin = 0.0, 0.0, 0.0, "Inibito (Inverno)"
 
             elevation_api = self._safe_get(data_list_base[i].get("elevation", 0))
-            delta_h = elevation_gpx - elevation_api
+            has_ele = getattr(self.parent, "has_elevation", True)
+            if has_ele:
+                delta_h = elevation_gpx - elevation_api
+            else:
+                elevation_gpx = elevation_api
+                delta_h = 0.0
+                if not pump_ele_updated:
+                    self.pump_elevation_m = elevation_api
+                    pump_ele_updated = True
             is_inversion = (
                 (delta_h < 0)
                 and (solar_rad < 50.0)
