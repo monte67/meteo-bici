@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 import math
 import re
 import html
+import time
 import gpxpy
 import pandas as pd
 import numpy as np
@@ -34,6 +35,15 @@ PAVED_SURFACES = [
 
 WATER_SEARCH_INTERVAL_KM = 20.0
 WATER_SEARCH_RADIUS_M = 500.0
+
+OVERPASS_CHUNK_BASE_KM = 7.0
+OVERPASS_MAX_BBOXES = 25
+OVERPASS_BBOX_MARGIN_DEG = 0.002
+OVERPASS_SERVER_TIMEOUT_S = 25
+OVERPASS_CONNECT_TIMEOUT_S = 5.0
+OVERPASS_READ_TIMEOUT_S = 25.0
+OVERPASS_TOTAL_BUDGET_S = 40.0
+OVERPASS_MIN_REMAINING_S = 6.0
 
 CURRENT_MODEL = "ICON-2I Primary (2.2km) + Fallback D2/Globale"
 MIN_ABSOLUTE_PRESSURE_BAR = 1.80
@@ -105,6 +115,15 @@ MAP_LEGEND_LABELS = {
     "WET_ROAD": "Fondo bagnato",
     "COLD_DAMP": "Freddo / umido",
     "SAFE": "Fondo regolare",
+}
+
+GRAVEL_CAT_STYLES = {
+    -1: ("#607d8b", "Asfalto / strada", "A", "Fondo pavimentato / stradale."),
+    0: ("#0284c7", "Cat 0 · Fondo compatto", "B", "tracktype=grade1, fondo duro/lastricato."),
+    1: ("#0d9488", "Cat 1 · Sterrato compatto", "B", "tracktype=grade2 o compacted, scorrevole."),
+    2: ("#d97706", "Cat 2 · Gravel classico", "C", "tracktype=grade3, ghiaia/sterrato standard."),
+    3: ("#dc2626", "Cat 3 · Sconnesso / pendente", "C", "tracktype=grade4, sentiero o sterrato ≥ 8%."),
+    4: ("#9333ea", "Cat 4 · Tecnico / MTB", "D", "tracktype=grade5, rocce/fango/scala MTB ≥ 1."),
 }
 
 def _safe_float(val, default=0.0):
@@ -606,20 +625,40 @@ class RaceEngineerAnalyzer:
         self.all_water_nodes = []
         self.smart_water_stops = []
 
-        chunk_dist_km = 4.0
+        total_km = (
+            float(self.df["cum_dist_km"].iloc[-1])
+            if "cum_dist_km" in self.df.columns and len(self.df) > 0
+            else 0.0
+        )
+        chunk_dist_km = (
+            max(OVERPASS_CHUNK_BASE_KM, total_km / OVERPASS_MAX_BBOXES)
+            if total_km > 0
+            else OVERPASS_CHUNK_BASE_KM
+        )
+
         bboxes = []
-        margin = 0.002
+        margin = OVERPASS_BBOX_MARGIN_DEG
         chunk_points = []
         last_km = 0.0
+        n_pts = len(self.df)
 
-        for idx, row in self.df.iterrows():
-            chunk_points.append((row["lat"], row["lon"]))
-            if row["cum_dist_km"] - last_km >= chunk_dist_km or idx == len(self.df) - 1:
+        for i, (lat, lon, cum_km) in enumerate(
+            zip(
+                self.df["lat"].to_numpy(dtype=float),
+                self.df["lon"].to_numpy(dtype=float),
+                self.df["cum_dist_km"].to_numpy(dtype=float),
+            )
+        ):
+            chunk_points.append((lat, lon))
+            if (cum_km - last_km) >= chunk_dist_km or i == n_pts - 1:
                 lats = [p[0] for p in chunk_points]
                 lons = [p[1] for p in chunk_points]
-                bboxes.append(f"({min(lats)-margin},{min(lons)-margin},{max(lats)+margin},{max(lons)+margin})")
-                last_km = row["cum_dist_km"]
-                chunk_points = []
+                bboxes.append(
+                    f"({min(lats) - margin:.5f},{min(lons) - margin:.5f},"
+                    f"{max(lats) + margin:.5f},{max(lons) + margin:.5f})"
+                )
+                last_km = cum_km
+                chunk_points = [(lat, lon)]
 
         query_elements = []
         for bbox in bboxes:
@@ -629,7 +668,7 @@ class RaceEngineerAnalyzer:
             query_elements.append(f'node["amenity"="drinking_water"]{bbox};')
 
         query = f"""
-        [out:json][timeout:90];
+        [out:json][timeout:{OVERPASS_SERVER_TIMEOUT_S}];
         (
           {"".join(query_elements)}
         );
@@ -651,10 +690,27 @@ class RaceEngineerAnalyzer:
 
         data = None
         errors = []
+        deadline = time.monotonic() + OVERPASS_TOTAL_BUDGET_S
 
         for url in overpass_urls:
+            remaining = deadline - time.monotonic()
+            if remaining < OVERPASS_MIN_REMAINING_S:
+                errors.append(
+                    f"Budget complessivo esaurito ({OVERPASS_TOTAL_BUDGET_S:.0f}s): "
+                    "tentativi sui mirror residui interrotti"
+                )
+                break
+
+            connect_t = min(OVERPASS_CONNECT_TIMEOUT_S, remaining * 0.25)
+            read_t = min(OVERPASS_READ_TIMEOUT_S, remaining - connect_t)
+
             try:
-                response = requests.post(url, data={"data": query}, headers=headers, timeout=(10, 100))
+                response = requests.post(
+                    url,
+                    data={"data": query},
+                    headers=headers,
+                    timeout=(connect_t, read_t),
+                )
                 if response.status_code != 200:
                     errors.append(f"{url}: HTTP {response.status_code}")
                     continue
@@ -1962,14 +2018,80 @@ class WeatherVisualizerPro(WeatherCorePro):
         return kept
 
     @staticmethod
+    def _build_gravel_legend_inner(terrain_summary, overpass_ok=True):
+        """Contenuto HTML interno della legenda categorie fondo (Asfalto + Cat 0–4)."""
+        def _row(color, label):
+            return (
+                f'<div style="display:flex;align-items:center;gap:7px;margin:2px 0;">'
+                f'<span style="display:inline-block;width:14px;height:5px;border-radius:3px;'
+                f'background:{html.escape(color)};border:1px solid rgba(0,0,0,0.12);flex-shrink:0;"></span>'
+                f'<span>{html.escape(label)}</span></div>'
+            )
+
+        if not overpass_ok:
+            return (
+                '<div style="color:#92400e;background:#fef3c7;border:1px solid #f59e0b;'
+                'border-radius:5px;padding:4px 6px;font-size:10.5px;">'
+                'Dati sterrati non disponibili (Overpass offline): traccia mostrata come asfalto.'
+                '</div>'
+            )
+
+        ts = terrain_summary or {}
+        zones = ts.get("zones", {}) or {}
+        cat_km = ts.get("cat_km", {}) or {}
+        total_km = float(ts.get("total_km", 0.0) or 0.0)
+        gravel_km = float(ts.get("gravel_km", 0.0) or 0.0)
+        pct_gravel = float(ts.get("pct_gravel", 0.0) or 0.0)
+
+        active_rows = []
+        road_km = float(zones.get("A", 0.0) or 0.0)
+        if road_km > 0.005:
+            c, lbl, _, _ = GRAVEL_CAT_STYLES[-1]
+            active_rows.append(_row(c, f"{lbl} ({road_km:.1f} km)"))
+
+        for g in range(5):
+            km_g = float(cat_km.get(g, 0.0) or 0.0)
+            if km_g > 0.005:
+                c, lbl, _, _ = GRAVEL_CAT_STYLES[g]
+                active_rows.append(_row(c, f"{lbl} ({km_g:.1f} km)"))
+
+        if not active_rows:
+            active_rows.append('<div style="color:#666;">Nessun tratto classificato</div>')
+
+        summary_line = (
+            f'<div style="margin-top:5px;padding-top:4px;border-top:1px solid rgba(0,0,0,0.12);'
+            f'font-size:10.5px;color:#374151;">'
+            f'Sterrato: <strong>{gravel_km:.1f} / {total_km:.1f} km</strong> ({pct_gravel:.0f}%)'
+            f'</div>'
+        )
+
+        all_cats_html = "".join(
+            _row(
+                GRAVEL_CAT_STYLES[g][0],
+                f"{GRAVEL_CAT_STYLES[g][1]} (Zona {GRAVEL_CAT_STYLES[g][2]})",
+            )
+            for g in (-1, 0, 1, 2, 3, 4)
+        )
+        details_cats = (
+            '<details style="margin-top:4px;font-size:10.5px;">'
+            '<summary style="cursor:pointer;color:#4a5568;font-weight:600;">Tutte le categorie</summary>'
+            f'<div style="margin-top:3px;">{all_cats_html}</div>'
+            '</details>'
+        )
+
+        return "".join(active_rows) + summary_line + details_cats
+
+    @staticmethod
     def _build_map_legend_html(
         legend_items,
         has_wind_arrows=False,
         has_winter=False,
         has_summer=False,
         compact=False,
+        gravel_legend_inner=None,
+        id_prefix=None,
     ):
-        """Costruisce la legenda HTML fissa in basso a sinistra per la mappa Folium."""
+        """Costruisce la legenda HTML fissa in basso a sinistra (meteo + switch sterrati)."""
         def _row(color, label):
             return (
                 f'<div style="display:flex;align-items:center;gap:7px;margin:2px 0;">'
@@ -2041,6 +2163,17 @@ class WeatherVisualizerPro(WeatherCorePro):
             '</details>'
         )
 
+        meteo_inner = f"{rows_html}{wind_html}{details_all_colors}"
+        if id_prefix and gravel_legend_inner is not None:
+            body_html = (
+                f'<div id="{id_prefix}-legend-meteo">{meteo_inner}</div>'
+                f'<div id="{id_prefix}-legend-gravel" style="display:none;">{gravel_legend_inner}</div>'
+            )
+            title_id_attr = f' id="{id_prefix}-legend-title"'
+        else:
+            body_html = meteo_inner
+            title_id_attr = ""
+
         event_guards = (
             'onmousedown="event.stopPropagation();" ondblclick="event.stopPropagation();" '
             'onwheel="event.stopPropagation();" '
@@ -2055,11 +2188,11 @@ class WeatherVisualizerPro(WeatherCorePro):
                 'color:#1f2933;border:1px solid rgba(0,0,0,0.18);border-radius:8px;'
                 'box-shadow:0 2px 8px rgba(0,0,0,0.18);padding:6px 8px;'
                 'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;'
-                'font-size:10.5px;line-height:1.3;max-width:185px;max-height:145px;overflow-y:auto;">'
+                'font-size:10.5px;line-height:1.3;max-width:195px;max-height:155px;overflow-y:auto;">'
                 '<details style="margin:0;">'
                 '<summary style="cursor:pointer;font-weight:700;font-size:11px;list-style:none;">'
                 '▾ Legenda</summary>'
-                f'<div style="margin-top:4px;">{rows_html}{wind_html}{details_all_colors}</div>'
+                f'<div style="margin-top:4px;">{body_html}</div>'
                 '</details></div>'
             )
 
@@ -2070,9 +2203,9 @@ class WeatherVisualizerPro(WeatherCorePro):
             'color:#1f2933;border:1px solid rgba(0,0,0,0.18);border-radius:8px;'
             'box-shadow:0 2px 8px rgba(0,0,0,0.18);padding:8px 10px;'
             'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;'
-            'font-size:11.5px;line-height:1.3;max-width:230px;max-height:240px;overflow-y:auto;">'
-            '<div style="font-weight:700;margin-bottom:4px;font-size:12px;">Legenda tracciato</div>'
-            f'{rows_html}{wind_html}{details_all_colors}</div>'
+            'font-size:11.5px;line-height:1.3;max-width:245px;max-height:255px;overflow-y:auto;">'
+            f'<div{title_id_attr} style="font-weight:700;margin-bottom:4px;font-size:12px;">Legenda tracciato</div>'
+            f'{body_html}</div>'
         )
         
     def generate_combined_map(
@@ -2091,14 +2224,49 @@ class WeatherVisualizerPro(WeatherCorePro):
         start_lat = self.df.iloc[0]["lat"]
         start_lon = self.df.iloc[0]["lon"]
 
-        m = folium.Map(location=[start_lat, start_lon], zoom_start=11, tiles="CartoDB positron", prefer_canvas=True,)
+        m = folium.Map(
+            location=[start_lat, start_lon],
+            zoom_start=11,
+            tiles=None,
+            prefer_canvas=True,
+        )
 
+        # Prima le mappe spente (show=False), poi la predefinita (show=True)
         folium.TileLayer(
             tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-            attr="Esri",
-            name="Satellite",
+            attr="Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community",
+            name="🛰️ Satellite (Esri)",
             overlay=False,
             control=True,
+            show=False,
+            max_zoom=18,
+        ).add_to(m)
+
+        # Facoltativo: terzo sfondo di riserva in caso di rate limit di OpenTopoMap
+        # folium.TileLayer(
+        #     tiles="OpenStreetMap",
+        #     name="🛣️ Strade (OpenStreetMap)",
+        #     overlay=False,
+        #     control=True,
+        #     show=False,
+        #     max_zoom=19,
+        # ).add_to(m)
+
+        folium.TileLayer(
+            tiles="https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
+            attr=(
+                'Map data: © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, '
+                '<a href="http://viewfinderpanoramas.org">SRTM</a> | '
+                'Map style: © <a href="https://opentopomap.org">OpenTopoMap</a> '
+                '(<a href="https://creativecommons.org/licenses/by-sa/3.0/">CC-BY-SA</a>)'
+            ),
+            name="🗺️ Topo (OpenTopoMap)",
+            overlay=False,
+            control=True,
+            show=True,
+            subdomains="abc",
+            max_native_zoom=17,
+            max_zoom=18,
         ).add_to(m)
 
         folium.Marker([start_lat, start_lon], tooltip="🟢 PARTENZA", icon=folium.Icon(color="green", icon="play", prefix="fa")).add_to(m)
@@ -2107,7 +2275,12 @@ class WeatherVisualizerPro(WeatherCorePro):
 
         df_vis = self._apply_right_hand_traffic_offset(self.df, offset_meters=8.0)
 
-        weather_layer = folium.FeatureGroup(name=f"🌦️ Traccia Meteo ({CURRENT_MODEL})", show=True)
+        weather_layer = folium.FeatureGroup(
+            name=f"🌦️ Traccia Meteo ({CURRENT_MODEL})",
+            overlay=True,
+            control=False,
+            show=True,
+        )
         
         used_legend = {}
         has_winter_seg = False
@@ -2254,9 +2427,92 @@ class WeatherVisualizerPro(WeatherCorePro):
 
         weather_layer.add_to(m)
 
+        # Layer Categorie Sterrato (spento di default, alternato al meteo via toggle)
+        overpass_ok = bool(getattr(self.parent, "overpass_ok", True))
+        gravel_layer = folium.FeatureGroup(
+            name="🪨 Categorie Sterrato (Cat 0–4)",
+            overlay=True,
+            control=False,
+            show=False,
+        )
+        if overpass_ok and n_pts >= 2:
+            if "is_gravel" in df_vis.columns and "gravel_grade" in df_vis.columns:
+                is_g_arr = df_vis["is_gravel"].fillna(False).to_numpy(dtype=bool)
+                raw_grade_arr = (
+                    pd.to_numeric(df_vis["gravel_grade"], errors="coerce")
+                    .fillna(-1)
+                    .to_numpy(dtype=int)
+                )
+                grade_arr = np.where(is_g_arr, np.clip(raw_grade_arr, 0, 4), -1)
+            else:
+                grade_arr = np.full(n_pts, -1, dtype=int)
+
+            # Ogni edge (i-1 -> i) ha lunghezza dist_m[i]: assegnarlo a grade_arr[1:]
+            # allinea esattamente la somma dei popup ai km per categoria mostrati in legenda.
+            edge_grade = grade_arr[1:]
+            ele_col_vis = "ele_smooth" if "ele_smooth" in df_vis.columns else "ele"
+            ele_arr = (
+                pd.to_numeric(df_vis[ele_col_vis], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+                if ele_col_vis in df_vis.columns
+                else np.zeros(n_pts, dtype=float)
+            )
+            grad_arr = (
+                pd.to_numeric(df_vis["gradient"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+                if "gradient" in df_vis.columns
+                else np.zeros(n_pts, dtype=float)
+            )
+            has_ele = bool(getattr(self.parent, "has_elevation", False))
+
+            run_start = 0
+            for j in range(1, len(edge_grade) + 1):
+                if j == len(edge_grade) or edge_grade[j] != edge_grade[run_start]:
+                    g_val = int(edge_grade[run_start])
+                    g_color, g_label, g_zone, g_desc = GRAVEL_CAT_STYLES.get(g_val, GRAVEL_CAT_STYLES[-1])
+                    g_weight = 5 if g_val == -1 else (8 if g_val >= 3 else 7)
+                    g_opacity = 0.80 if g_val == -1 else 0.92
+
+                    sub_df = df_vis.iloc[run_start : j + 1]
+                    km_s = float(sub_df["cum_dist_km"].iloc[0])
+                    km_e = float(sub_df["cum_dist_km"].iloc[-1])
+                    seg_km = max(0.0, km_e - km_s)
+                    dist_txt = f"{seg_km * 1000:.0f} m" if seg_km < 1.0 else f"{seg_km:.2f} km"
+
+                    if has_ele and seg_km > 0.005:
+                        mean_grad = ((ele_arr[j] - ele_arr[run_start]) / (seg_km * 1000.0)) * 100.0
+                        max_abs_grad = float(np.max(np.abs(grad_arr[run_start : j + 1])))
+                        grad_line = f"Pendenza media: {mean_grad:+.1f}% (picco: {max_abs_grad:.1f}%)<br>"
+                    else:
+                        grad_line = "Pendenza: N/D<br>"
+
+                    zone_p = ZONE_PRESSURES.get(g_zone, REF_ROAD_PRESSURE_BAR)
+                    sub_coords = self._decimate_coords(
+                        list(zip(sub_df["lat"], sub_df["lon"])),
+                        min_step_m=decimate_step_m,
+                    )
+                    g_popup = (
+                        f"<b>{html.escape(g_label)}</b><br>"
+                        f"Zona {g_zone} (rif. {zone_p:.2f} bar)<br>"
+                        f"Tratto {km_s:.2f} – {km_e:.2f} km ({dist_txt})<br>"
+                        f"{grad_line}"
+                        f"<small>{html.escape(g_desc)}</small>"
+                    )
+                    folium.PolyLine(
+                        locations=sub_coords,
+                        color=g_color,
+                        weight=g_weight,
+                        opacity=g_opacity,
+                        tooltip=f"{g_label} · km {km_s:.1f}–{km_e:.1f} ({dist_txt})",
+                        popup=folium.Popup(g_popup, max_width=290),
+                    ).add_to(gravel_layer)
+
+                    run_start = j
+
+        gravel_layer.add_to(m)
+
         # Layer Vento (direzione dal vento medio, raffiche trattate come scalare di turbolenza)
         grid_cells = self._generate_hybrid_wind_field(step_bici_km=wind_step_km, step_griglia_meteo=0.02, min_wind_speed=5.0)
         wind_arrows_drawn = 0
+        wind_arrow_cluster = None
 
         if grid_cells:
             wind_arrow_cluster = plugins.MarkerCluster(
@@ -2365,12 +2621,129 @@ class WeatherVisualizerPro(WeatherCorePro):
         legend_items = [
             key for key, _ in sorted(used_legend.items(), key=lambda kv: (-kv[1], kv[0][1]))
         ]
+        map_var = m.get_name()
+        weather_var = weather_layer.get_name()
+        gravel_var = gravel_layer.get_name()
+        wind_var = (
+            wind_arrow_cluster.get_name()
+            if (wind_arrow_cluster is not None and wind_arrows_drawn > 0)
+            else None
+        )
+        wind_js_ref = wind_var if wind_var else "null"
+
+        gravel_legend_inner = self._build_gravel_legend_inner(
+            getattr(self.parent, "terrain_summary", {}),
+            overpass_ok=overpass_ok,
+        )
         legend_html = self._build_map_legend_html(
             legend_items,
             has_wind_arrows=(wind_arrows_drawn > 0),
             has_winter=has_winter_seg,
             has_summer=has_summer_seg,
             compact=compact_legend,
+            gravel_legend_inner=gravel_legend_inner,
+            id_prefix=map_var,
         )
         m.get_root().html.add_child(folium.Element(legend_html))
+
+        btn_font = "11px" if compact_legend else "12px"
+        btn_pad = "4px 9px" if compact_legend else "5px 12px"
+        gravel_disabled_attr = (
+            ' disabled title="Dati sterrati non disponibili (Overpass offline)"'
+            if not overpass_ok
+            else ""
+        )
+        gravel_btn_label = "🪨 Sterrati (N/D)" if not overpass_ok else "🪨 Sterrati"
+        gravel_btn_color = "#9ca3af" if not overpass_ok else "#374151"
+        gravel_btn_cursor = "not-allowed" if not overpass_ok else "pointer"
+
+        toggle_html = (
+            '<div onclick="event.stopPropagation();" onmousedown="event.stopPropagation();" '
+            'ondblclick="event.stopPropagation();" onwheel="event.stopPropagation();" '
+            'ontouchstart="event.stopPropagation();" ontouchmove="event.stopPropagation();" '
+            'style="position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:9999;'
+            'display:inline-flex;align-items:center;gap:2px;padding:3px;'
+            'background:rgba(255,255,255,0.95);backdrop-filter:blur(4px);'
+            'border:1px solid rgba(0,0,0,0.18);border-radius:999px;'
+            'box-shadow:0 2px 8px rgba(0,0,0,0.18);white-space:nowrap;'
+            'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;">'
+            f'<button id="{map_var}-btn-meteo" type="button" aria-pressed="true" '
+            f'style="border:none;border-radius:999px;padding:{btn_pad};font-size:{btn_font};'
+            'font-weight:700;background:#1f2937;color:#ffffff;cursor:pointer;">'
+            '🌦️ Meteo</button>'
+            f'<button id="{map_var}-btn-gravel" type="button" aria-pressed="false"{gravel_disabled_attr} '
+            f'style="border:none;border-radius:999px;padding:{btn_pad};font-size:{btn_font};'
+            f'font-weight:500;background:transparent;color:{gravel_btn_color};cursor:{gravel_btn_cursor};">'
+            f'{gravel_btn_label}</button>'
+            '</div>'
+        )
+        m.get_root().html.add_child(folium.Element(toggle_html))
+
+        # JS puro (senza tag <script>): Folium lo appende dentro il proprio blocco <script>
+        # JS puro (senza tag <script>): Folium lo appende dentro il proprio blocco <script>
+        toggle_js = f"""
+        (function() {{
+            var m = {map_var};
+            var weatherLayer = {weather_var};
+            var gravelLayer = {gravel_var};
+            var windLayer = {wind_js_ref};
+            var currentMode = "meteo";
+            var windVisibleInMeteo = windLayer ? m.hasLayer(windLayer) : false;
+
+            var btnMeteo = document.getElementById("{map_var}-btn-meteo");
+            var btnGravel = document.getElementById("{map_var}-btn-gravel");
+            var legMeteo = document.getElementById("{map_var}-legend-meteo");
+            var legGravel = document.getElementById("{map_var}-legend-gravel");
+            var legTitle = document.getElementById("{map_var}-legend-title");
+
+            function setMode(mode) {{
+                var showGravel = (mode === "gravel");
+                var targetMode = showGravel ? "gravel" : "meteo";
+                if (targetMode === currentMode) {{
+                    return;
+                }}
+
+                if (showGravel) {{
+                    if (windLayer) {{
+                        windVisibleInMeteo = m.hasLayer(windLayer);
+                        if (m.hasLayer(windLayer)) m.removeLayer(windLayer);
+                    }}
+                    if (m.hasLayer(weatherLayer)) m.removeLayer(weatherLayer);
+                    if (!m.hasLayer(gravelLayer)) m.addLayer(gravelLayer);
+                }} else {{
+                    if (m.hasLayer(gravelLayer)) m.removeLayer(gravelLayer);
+                    if (!m.hasLayer(weatherLayer)) m.addLayer(weatherLayer);
+                    if (windLayer && windVisibleInMeteo && !m.hasLayer(windLayer)) {{
+                        m.addLayer(windLayer);
+                    }}
+                }}
+                currentMode = targetMode;
+
+                if (btnMeteo && btnGravel) {{
+                    btnMeteo.setAttribute("aria-pressed", showGravel ? "false" : "true");
+                    btnGravel.setAttribute("aria-pressed", showGravel ? "true" : "false");
+                    btnMeteo.style.background = showGravel ? "transparent" : "#1f2937";
+                    btnMeteo.style.color = showGravel ? "#374151" : "#ffffff";
+                    btnMeteo.style.fontWeight = showGravel ? "500" : "700";
+                    if (!btnGravel.disabled) {{
+                        btnGravel.style.background = showGravel ? "#1f2937" : "transparent";
+                        btnGravel.style.color = showGravel ? "#ffffff" : "#374151";
+                        btnGravel.style.fontWeight = showGravel ? "700" : "500";
+                    }}
+                }}
+
+                if (legMeteo) legMeteo.style.display = showGravel ? "none" : "block";
+                if (legGravel) legGravel.style.display = showGravel ? "block" : "none";
+                if (legTitle) legTitle.textContent = showGravel ? "Categorie fondo" : "Legenda tracciato";
+            }}
+
+            if (btnMeteo) {{
+                btnMeteo.addEventListener("click", function() {{ setMode("meteo"); }});
+            }}
+            if (btnGravel && !btnGravel.disabled) {{
+                btnGravel.addEventListener("click", function() {{ setMode("gravel"); }});
+            }}
+        }})();
+        """
+        m.get_root().script.add_child(folium.Element(toggle_js))
         return m
