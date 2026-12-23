@@ -1,15 +1,18 @@
+from datetime import date, datetime, time, timedelta
+import hashlib
+import html
+from pathlib import Path
+import re
 import threading
 import time as pytime
-import hashlib
-from pathlib import Path
-import weather_core
-import streamlit.components.v1 as components
-from datetime import date, time
-import html
-import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 import pandas as pd
 import streamlit as st
-from streamlit_folium import st_folium
+import streamlit.components.v1 as components
+
+import physics_engine
+import weather_core
 
 from weather_core import (
     RaceEngineerAnalyzer,
@@ -26,17 +29,38 @@ st.set_page_config(
 st.title("🚴 Analisi Meteo, Fondo e Gomme")
 st.caption("Previsione microclimatica ad alta risoluzione (ICON-2I 2.2 km) lungo la tua traccia GPX.")
 
+# Orizzonte massimo in giorni del selettore data: allinealo al download meteo in weather_core.py
+# (es. 2–3 giorni se usi solo ICON-2I/D2; 7 giorni se fai fallback su modelli globali/best_match)
+MAX_FORECAST_DAYS = 7
+
 # Alza CACHE_SCHEMA ("v2", "v3"...) solo se cambi logica in app.py
-# che altera il risultato salvato in cache senza modificare weather_core.py
+# che altera il risultato salvato in cache senza modificare weather_core.py o physics_engine.py
 CACHE_SCHEMA = "v1"
 
 
-def _compute_cache_version() -> str:
+def _today_rome() -> date:
     try:
-        # Hashing dei byte del file (non del timestamp): identico su PC, server e Cloud
-        digest = hashlib.sha256(Path(weather_core.__file__).read_bytes()).hexdigest()[:12]
-    except (OSError, TypeError, AttributeError):
-        digest = "static"
+        return datetime.now(ZoneInfo("Europe/Rome")).date()
+    except ZoneInfoNotFoundError:
+        return date.today()
+
+
+def _compute_cache_version() -> str:
+    hasher = hashlib.sha256()
+    found_any = False
+    for mod in (weather_core, physics_engine):
+        try:
+            # Hashing dei byte del file (non del timestamp): identico su PC, server e Cloud
+            raw_bytes = Path(mod.__file__).read_bytes()
+        except (OSError, TypeError, AttributeError):
+            continue
+        hasher.update(mod.__name__.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(raw_bytes)
+        hasher.update(b"\0")
+        found_any = True
+
+    digest = hasher.hexdigest()[:12] if found_any else "static"
     return f"{CACHE_SCHEMA}-{digest}"
 
 
@@ -176,11 +200,31 @@ with st.sidebar:
     st.header("⚙️ Parametri Uscita")
     uploaded_gpx = st.file_uploader("Carica traccia .GPX", type=["gpx"])
 
+    today_it = _today_rome()
+    max_date = today_it + timedelta(days=MAX_FORECAST_DAYS)
+
     col_d, col_t = st.columns(2)
     with col_d:
-        data_partenza = st.date_input("Data", value=date.today())
+        data_partenza = st.date_input(
+            "Data",
+            value=today_it,
+            min_value=today_it,
+            max_value=max_date,
+            format="DD/MM/YYYY",
+        )
     with col_t:
         ora_partenza = st.time_input("Partenza", value=time(8, 30), step=1800)
+
+    date_time_ok = (
+        data_partenza is not None
+        and ora_partenza is not None
+        and today_it <= data_partenza <= max_date
+    )
+    if not date_time_ok:
+        st.caption(
+            f"⚠️ Inserisci un'ora e una data valide (tra **{today_it.strftime('%d/%m/%Y')}** "
+            f"e **{max_date.strftime('%d/%m/%Y')}**)."
+        )
 
     ritmo_kmh = st.slider(
         "Passo medio stimato (km/h)",
@@ -206,11 +250,12 @@ with st.sidebar:
         5: "5 · Soglia elevata (Solo vento forte)",
     }
 
-    soglia_vento = st.select_slider(
+    soglia_vento = st.slider(
         "Soglia allarme vento",
-        options=[1, 2, 3, 4, 5],
+        min_value=1,
+        max_value=5,
         value=3,
-        format_func=lambda x: soglia_labels[x],
+        step=1,
         help=(
             "Imposta l'asticella di intensità del vento oltre la quale far scattare gli allarmi e i vettori sulla mappa.\n\n"
             "• **1–2 · Soglia bassa (segnala facilmente):** consigliata in **luoghi per natura poco ventosi o calmi** "
@@ -221,6 +266,9 @@ with st.sidebar:
             "dove una brezza tesa è la normalità e una soglia bassa trasformerebbe l'intera mappa in un allarme continuo."
         ),
     )
+    st.caption(f"Attuale: **{soglia_labels[soglia_vento]}**")
+
+    st.divider()
 
     modalita_mobile = st.toggle(
         "Modalità mobile (mappa leggera)",
@@ -232,21 +280,49 @@ with st.sidebar:
         "🚀 Analizza Percorso",
         type="primary",
         use_container_width=True,
+        disabled=not date_time_ok,
         help="Avvia l'analisi del percorso. I risultati restano in cache; se OpenStreetMap era offline, riprova automaticamente.",
     )
     st.caption(f"Build cache: `{CACHE_VERSION}`")
 
-# --- CONTENUTO PRINCIPALE ---
-if uploaded_gpx is None:
+MAX_GPX_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _reset_gpx_session() -> None:
     st.session_state["ready"] = False
     st.session_state["loaded_gpx_id"] = None
     st.session_state.pop("applied_params", None)
     st.session_state.pop("osm_fallback_gpx_id", None)
     st.session_state.pop("osm_fallback_data", None)
+
+
+# --- CONTENUTO PRINCIPALE ---
+if uploaded_gpx is None:
+    _reset_gpx_session()
     st.info("👈 Carica un file **.GPX** nella barra laterale per iniziare l'analisi del percorso.")
     st.stop()
 
+if uploaded_gpx.size == 0:
+    _reset_gpx_session()
+    st.error("Il file caricato è vuoto (0 byte). Controlla di aver esportato correttamente la traccia `.gpx`.")
+    st.stop()
+
+if uploaded_gpx.size > MAX_GPX_BYTES:
+    _reset_gpx_session()
+    size_mb = uploaded_gpx.size / (1024 * 1024)
+    st.error(
+        f"Il file è troppo grande ({size_mb:.1f} MB). Il limite massimo è "
+        f"{MAX_GPX_BYTES // (1024 * 1024)} MB: carica un `.gpx` standard "
+        "(di solito pesa da pochi KB a 2–3 MB)."
+    )
+    st.stop()
+
 gpx_bytes = uploaded_gpx.getvalue()
+if not gpx_bytes or len(gpx_bytes) > MAX_GPX_BYTES:
+    _reset_gpx_session()
+    st.error("Dimensione del file `.gpx` non valida. Prova a ricaricare la traccia.")
+    st.stop()
+
 gpx_hash = hashlib.sha256(gpx_bytes).hexdigest()
 gpx_id = f"{uploaded_gpx.name}_{gpx_hash[:12]}"
 fallback_key = f"{gpx_id}_{CACHE_VERSION}"
@@ -260,23 +336,37 @@ if st.session_state.get("loaded_gpx_id") != gpx_id:
     st.session_state.pop("osm_fallback_data", None)
 
 # Se l'utente preme il pulsante, azzera solo il fallback locale della sua sessione
-if analizza_btn:
+if analizza_btn and date_time_ok:
     st.session_state.pop("osm_fallback_gpx_id", None)
     st.session_state.pop("osm_fallback_data", None)
     st.session_state["ready"] = True
 
-current_params = {
-    "date_str": str(data_partenza),
-    "time_str": ora_partenza.strftime("%H:%M"),
-    "avg_speed_kmh": float(ritmo_kmh),
-}
-params_to_run = current_params if analizza_btn else st.session_state.get("applied_params")
+current_params = (
+    {
+        "date_str": data_partenza.isoformat(),
+        "time_str": ora_partenza.strftime("%H:%M"),
+        "avg_speed_kmh": float(ritmo_kmh),
+    }
+    if date_time_ok
+    else None
+)
+params_to_run = (
+    current_params
+    if (analizza_btn and date_time_ok)
+    else st.session_state.get("applied_params")
+)
 
 if not st.session_state.get("ready") or not params_to_run:
-    st.info(
-        f"📂 Traccia **{uploaded_gpx.name}** caricata. Imposta data, ora e parametri nella barra laterale, "
-        "poi premi **🚀 Analizza Percorso** per avviare il calcolo."
-    )
+    if not date_time_ok:
+        st.warning(
+            f"Imposta una data valida (tra **{today_it.strftime('%d/%m/%Y')}** e "
+            f"**{max_date.strftime('%d/%m/%Y')}**) e un'ora di partenza nella barra laterale per procedere."
+        )
+    else:
+        st.info(
+            f"📂 Traccia **{uploaded_gpx.name}** caricata. Imposta data, ora e parametri nella barra laterale, "
+            "poi premi **🚀 Analizza Percorso** per avviare il calcolo."
+        )
     st.stop()
 
 if st.session_state.get("ready"):
@@ -312,7 +402,14 @@ if st.session_state.get("ready"):
             )
             st.session_state["applied_params"] = dict(params_to_run)
         except Exception as exc:
-            st.error(f"Errore durante l'elaborazione dei dati meteo/GPX: {exc}")
+            st.error(
+                "Non sono riuscito a completare l'analisi: il file `.gpx` potrebbe essere danneggiato "
+                "o non valido, oppure i server meteo non stanno rispondendo in questo momento. "
+                "Riprova tra qualche secondo premendo **Analizza Percorso** o verifica l'esportazione della traccia."
+            )
+            with st.expander("Dettagli tecnici per il debug"):
+                st.caption("Se il problema persiste, copia questo codice e mandamelo insieme al file GPX:")
+                st.code(f"{type(exc).__name__}: {exc}", language="text")
             st.stop()
 
     osm_ok = getattr(plugin.parent, "overpass_ok", True)
@@ -332,7 +429,13 @@ if st.session_state.get("ready"):
         )
 
     applied_params = st.session_state["applied_params"]
-    if current_params != applied_params:
+    if current_params is None:
+        st.warning(
+            f"⚠️ Data o ora mancanti o fuori intervallo nella barra laterale "
+            f"(i risultati mostrati sono ancora riferiti a **{applied_params['date_str']}** "
+            f"alle **{applied_params['time_str']}**)."
+        )
+    elif current_params != applied_params:
         st.info(
             f"🔄 **Parametri modificati in attesa di ricalcolo:** i risultati mostrati sono riferiti a "
             f"**{applied_params['date_str']}** alle **{applied_params['time_str']}** "
