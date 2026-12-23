@@ -6,6 +6,7 @@ import weather_core
 import streamlit.components.v1 as components
 from datetime import date, time
 import html
+import re
 import pandas as pd
 import streamlit as st
 from streamlit_folium import st_folium
@@ -156,6 +157,20 @@ def render_worst_scenario_box(briefing: dict) -> None:
     )
     st.markdown(banner_html, unsafe_allow_html=True)
 
+_MOBILE_UA_RE = re.compile(
+    r"android|iphone|ipod|ipad|mobile|blackberry|iemobile|opera mini",
+    re.IGNORECASE,
+)
+
+
+def _is_mobile_client() -> bool:
+    try:
+        headers = st.context.headers
+        ua = headers.get("User-Agent") or headers.get("user-agent") or ""
+        return bool(_MOBILE_UA_RE.search(str(ua)))
+    except (AttributeError, KeyError, RuntimeError, TypeError):
+        return False
+        
 # --- BARRA LATERALE ---
 with st.sidebar:
     st.header("⚙️ Parametri Uscita")
@@ -205,6 +220,12 @@ with st.sidebar:
             "• **4–5 · Soglia elevata (segnala solo vento forte):** consigliata sulla **costa o in luoghi per natura ventosi**, "
             "dove una brezza tesa è la normalità e una soglia bassa trasformerebbe l'intera mappa in un allarme continuo."
         ),
+    )
+
+    modalita_mobile = st.toggle(
+        "Modalità mobile (mappa leggera)",
+        value=_is_mobile_client(),
+        help="Riduce i vertici della traccia (~18 m), dirada le frecce vento (~550 m) e chiude la legenda.",
     )
 
     analizza_btn = st.button(
@@ -317,7 +338,7 @@ if st.session_state.get("ready"):
             f"**{applied_params['date_str']}** alle **{applied_params['time_str']}** "
             f"(passo **{applied_params['avg_speed_kmh']:.0f} km/h**). "
             "Premi **🚀 Analizza Percorso** nella barra laterale per aggiornare la previsione "
-            "*(temperatura di gonfiaggio e soglia vento si aggiornano invece in tempo reale)*."
+            "*(temperatura di gonfiaggio, soglia vento e modalità mobile si aggiornano invece in tempo reale)*."
         )
     
     # Aggiorna la temperatura di gonfiaggio in tempo reale senza rifare chiamate API
@@ -402,10 +423,15 @@ if st.session_state.get("ready"):
         "Clicca su un tratto del percorso per leggere temperatura del suolo, punto di brina/rugiada e bagnato stradale. "
         "Fai zoom per esplodere i vettori vento."
     )
-    mappa = plugin.generate_combined_map(exposure_level=soglia_vento)
+    mappa = plugin.generate_combined_map(
+        exposure_level=soglia_vento,
+        decimate_step_m=18.0 if modalita_mobile else 0.0,
+        wind_step_km=0.55 if modalita_mobile else 0.25,
+        compact_legend=modalita_mobile,
+    )
     components.html(
         mappa.get_root().render(),
-        height=540,
+        height=440 if modalita_mobile else 540,
         scrolling=False,
     )
 
