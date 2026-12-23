@@ -1224,7 +1224,12 @@ class WeatherCorePro:
 
             elevation_api = self._safe_get(data_list_base[i].get("elevation", 0))
             delta_h = elevation_gpx - elevation_api
-            is_inversion = (delta_h < 0) and (solar_rad < 50.0)
+            is_inversion = (
+                (delta_h < 0)
+                and (solar_rad < 50.0)
+                and (wind < 15.0)
+                and (precip_total < 0.5)
+            )
             t_lapse = 0.0 if is_inversion else 6.5
             td_lapse = 0.0 if is_inversion else 2.0
 
