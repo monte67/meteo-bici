@@ -37,6 +37,7 @@ WATER_SEARCH_RADIUS_M = 500.0
 
 CURRENT_MODEL = "ICON-2I Primary (2.2km) + Fallback D2/Globale"
 MIN_ABSOLUTE_PRESSURE_BAR = 1.80
+REAR_PRESSURE_OFFSET_BAR = 0.12
 WINTER_REGIME_THRESHOLD_C = 14.0
 
 FREEZING_PRECIP_CODES = {56, 57, 66, 67}
@@ -808,15 +809,18 @@ class RaceEngineerCalculator:
         r_smooth = km_smooth / total_dist
         delta_p = self.delta_p_max * (r_smooth ** self.gamma)
 
-        p_front_final = max(1.75, p_base + delta_p)
-        p_rear_final = p_front_final + 0.12
+        p_front_raw = p_base + delta_p
+        p_front_final = min(REF_ROAD_PRESSURE_BAR, max(MIN_ABSOLUTE_PRESSURE_BAR, p_front_raw))
+        p_front_out = round(p_front_final, 2)
+        p_rear_out = round(p_front_out + REAR_PRESSURE_OFFSET_BAR, 2)
 
-        delta_terrain_bar = round(p_front_final - REF_ROAD_PRESSURE_BAR, 2)
-        delta_terrain_pct = round((delta_terrain_bar / REF_ROAD_PRESSURE_BAR) * 100.0, 1)
+        delta_terrain_bar = round(p_front_out - REF_ROAD_PRESSURE_BAR, 2) + 0.0
+        delta_terrain_pct = round((delta_terrain_bar / REF_ROAD_PRESSURE_BAR) * 100.0, 1) + 0.0
 
         self.recommendation = {
-            "front": round(p_front_final, 2),
-            "rear": round(p_rear_final, 2),
+            "front": p_front_out,
+            "rear": p_rear_out,
+            "front_raw": round(p_front_raw, 3),  # facoltativo, utile per debug/log
             "delta_terrain_bar": delta_terrain_bar,
             "delta_terrain_pct": delta_terrain_pct,
             "r_smooth": round(r_smooth * 100, 1),
@@ -1381,8 +1385,8 @@ class WeatherCorePro:
             self.avg_ride_temp = sum(temps) / len(temps)
 
     def calculate_physics(self):
-        target_ant_base = self.base_pressure["front"]
-        target_post_base = self.base_pressure["rear"]
+        target_ant_base = max(MIN_ABSOLUTE_PRESSURE_BAR, float(self.base_pressure["front"]))
+        target_post_base = round(target_ant_base + REAR_PRESSURE_OFFSET_BAR, 2)
         delta_terrain_bar = self.base_pressure.get("delta_terrain_bar", 0.0)
         delta_terrain_pct = self.base_pressure.get("delta_terrain_pct", 0.0)
         notes = []
@@ -1463,7 +1467,7 @@ class WeatherCorePro:
         )
 
         target_ant_ride = max(MIN_ABSOLUTE_PRESSURE_BAR, target_ant_base - grip_correction)
-        target_post_ride = max(MIN_ABSOLUTE_PRESSURE_BAR, target_post_base - grip_correction)
+        target_post_ride = round(target_ant_ride + REAR_PRESSURE_OFFSET_BAR, 2)
 
         # Riferimento normalizzato su strada per calcolare il delta termico puro
         target_ref_ride = max(MIN_ABSOLUTE_PRESSURE_BAR, REF_ROAD_PRESSURE_BAR - grip_correction)
@@ -1486,11 +1490,12 @@ class WeatherCorePro:
         pump_post = round(float(np.mean(required_pump_rears)), 2)
         pump_ref = round(float(np.mean(required_pump_refs)), 2)
 
-        delta_grip_bar = round(-grip_correction, 2)
-        delta_thermal_bar = round(pump_ref - target_ref_ride, 2)
-        delta_meteo_bar = round(delta_grip_bar + delta_thermal_bar, 2)
-        delta_total_bar = round(delta_terrain_bar + delta_meteo_bar, 2)
-        delta_total_pct = round((delta_total_bar / REF_ROAD_PRESSURE_BAR) * 100.0, 1)
+        delta_grip_bar = round(target_ant_ride - target_ant_base, 2) + 0.0
+        grip_was_clamped = (target_ant_base - grip_correction) < (MIN_ABSOLUTE_PRESSURE_BAR - 1e-9)
+        delta_thermal_bar = round(pump_ref - target_ref_ride, 2) + 0.0
+        delta_meteo_bar = round(delta_grip_bar + delta_thermal_bar, 2) + 0.0
+        delta_total_bar = round(delta_terrain_bar + delta_meteo_bar, 2) + 0.0
+        delta_total_pct = round((delta_total_bar / REF_ROAD_PRESSURE_BAR) * 100.0, 1) + 0.0
 
         if abs(delta_thermal_bar) >= 0.02:
             notes.append(
@@ -1498,26 +1503,35 @@ class WeatherCorePro:
                 f"{delta_thermal_bar:+.2f} bar"
             )
 
+        grip_reason = None
         if freezing_corr > 0:
-            notes.append(f"🔴 Correzione aderenza (gelicidio previsto): {-freezing_corr:+.2f} bar")
+            grip_reason = "🔴 Correzione aderenza (gelicidio previsto)"
         elif snow_corr > 0:
             snow_lbl = f"neve/mista, {max_snowfall_cm:.1f} cm/h" if max_snowfall_cm > 0 else "neve/mista da codice WMO"
-            notes.append(f"❄️ Correzione aderenza ({snow_lbl}): {-snow_corr:+.2f} bar")
+            grip_reason = f"❄️ Correzione aderenza ({snow_lbl})"
         elif slush_corr > 0:
-            notes.append(f"🌨️ Correzione aderenza (pioggia su neve ~{max_snow_depth_m * 100:.0f} cm): {-slush_corr:+.2f} bar")
+            grip_reason = f"🌨️ Correzione aderenza (pioggia su neve ~{max_snow_depth_m * 100:.0f} cm)"
         elif snow_ground_corr > 0:
-            notes.append(f"🧊 Correzione aderenza (neve al suolo ~{max_snow_depth_m * 100:.0f} cm): {-snow_ground_corr:+.2f} bar")
+            grip_reason = f"🧊 Correzione aderenza (neve al suolo ~{max_snow_depth_m * 100:.0f} cm)"
         elif ice_corr > 0:
-            notes.append(f"❄️ Correzione aderenza (ghiaccio o brina previsti): {-ice_corr:+.2f} bar")
+            grip_reason = "❄️ Correzione aderenza (ghiaccio o brina previsti)"
         elif rain_corr > 0:
             rain_lbl = f"pioggia prevista, {max_rain:.1f} mm" if max_rain > 0 else "pioggia prevista da codice WMO"
-            notes.append(f"🌧️ Correzione aderenza ({rain_lbl}): {-rain_corr:+.2f} bar")
+            grip_reason = f"🌧️ Correzione aderenza ({rain_lbl})"
         elif wet_mem_corr > 0:
-            notes.append(f"💧 Correzione aderenza (fondo umido recente, W_road={max_w_road:.2f}): {-wet_mem_corr:+.2f} bar")
+            grip_reason = f"💧 Correzione aderenza (fondo umido recente, W_road={max_w_road:.2f})"
         elif soil_corr > 0:
-            notes.append(f"💩 Correzione aderenza (terreno saturo): {-soil_corr:+.2f} bar")
+            grip_reason = "💩 Correzione aderenza (terreno saturo)"
         elif slick_corr > 0:
-            notes.append(f"💧 Correzione aderenza (umidità/rugiada elevata): {-slick_corr:+.2f} bar")
+            grip_reason = "💧 Correzione aderenza (umidità/rugiada elevata)"
+
+        if grip_reason:
+            clamp_suffix = (
+                f" (limitata al minimo {MIN_ABSOLUTE_PRESSURE_BAR:.2f} bar; teorica {-grip_correction:+.2f} bar)"
+                if grip_was_clamped
+                else ""
+            )
+            notes.append(f"{grip_reason}: {delta_grip_bar:+.2f} bar{clamp_suffix}")
 
         return {
             "ride_temp": round(self.avg_ride_temp, 1),
