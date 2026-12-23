@@ -359,6 +359,7 @@ class RaceEngineerAnalyzer:
             raise ValueError("Il file caricato non è un GPX valido o risulta danneggiato.") from exc
 
         self.df = self._parse_gpx()
+        self.gpx = None
         total_dist = self.df["dist_m"].sum() / 1000 if "dist_m" in self.df.columns else 0.0
 
         self.terrain_summary = {
