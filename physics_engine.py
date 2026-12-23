@@ -261,7 +261,12 @@ class WinterPhysicsEngine:
         thaw_mud = out["thaw_mud_risk_flag"].to_numpy(dtype=bool)
         is_bridge = out["is_bridge_flag"].to_numpy(dtype=bool)
         is_shaded = out["is_shaded_flag"].to_numpy(dtype=bool)
-        is_gravel = out["is_gravel_flag"].to_numpy(dtype=bool) if "is_gravel_flag" in out.columns else np.zeros(len(out), dtype=bool)
+        surface_norm = self._normalize_surface_series(out)
+        is_gravel_norm = (surface_norm == "gravel").to_numpy(dtype=bool)
+        if "is_gravel_flag" in out.columns:
+            is_gravel = out["is_gravel_flag"].fillna(False).to_numpy(dtype=bool) | is_gravel_norm
+        else:
+            is_gravel = is_gravel_norm
 
         cond_freezing_rain = np.isin(wcode, [56, 57, 66, 67]) | ((rain_mm > 0.1) & (t_air <= 0.5))
 
@@ -290,12 +295,12 @@ class WinterPhysicsEngine:
         out["gravel_only_ice"] = cond_gravel_ice & ~(cond_wet_black_ice | cond_seepage_ice)
         cond_evap_freeze = evap_freeze & ((w_road >= self.cfg.w_road_crit_idx) | (rain_mm > 0.0))
 
-        cond_frost = (
-            (t_surf <= 0.0) &
-            (t_surf <= (t_frost + self.cfg.frost_margin_c)) &
-            (wind_ms <= self.cfg.max_frost_wind_ms)
+        cond_frost = (t_surf <= 0.0) & (t_surf <= (t_frost + self.cfg.frost_margin_c)) & (wind_ms <= self.cfg.max_frost_wind_ms)
+        cond_air_freeze = (
+            (t_air <= 0.0)
+            & (dew_spread <= 1.2)
+            & (soil_sat | (w_road >= self.cfg.w_road_crit_idx) | is_gravel | np.isin(wcode, [45, 48]))
         )
-
         cond_extreme_cold = t_wc <= -10.0
         cond_severe_wc = t_wc <= -5.0
 
@@ -305,30 +310,31 @@ class WinterPhysicsEngine:
         )
 
         conditions = [
-            cond_freezing_rain,  # 1 (Lvl 4)
-            cond_black_ice,      # 2 (Lvl 3)
-            cond_freezing_fog,   # 3 (Lvl 3)
-            cond_evap_freeze,    # 4 (Lvl 3)
-            cond_frost,          # 5 (Lvl 3)
-            cond_dense_fog,      # 6 (Lvl 2)
-            thaw_mud,            # 7 (Lvl 2)
-            cond_extreme_cold,   # 8 (Lvl 2)
-            cond_severe_wc,      # 9 (Lvl 2)
-            cond_cold_damp,      # 10 (Lvl 1)
+            cond_freezing_rain,   # 0 -> lv 4
+            cond_black_ice,       # 1 -> lv 3
+            cond_freezing_fog,    # 2 -> lv 3
+            cond_evap_freeze,     # 3 -> lv 3
+            cond_frost,           # 4 -> lv 3
+            cond_air_freeze,      # 5 -> lv 3
+            cond_dense_fog,       # 6 -> lv 2
+            thaw_mud,             # 7 -> lv 2
+            cond_extreme_cold,    # 8 -> lv 2
+            cond_severe_wc,       # 9 -> lv 2
+            cond_cold_damp,       # 10 -> lv 1
         ]
-
-        levels = [4, 3, 3, 3, 3, 2, 2, 2, 2, 1]
+        levels = [4, 3, 3, 3, 3, 3, 2, 2, 2, 2, 1]
         codes = [
-            "FREEZING_RAIN",
-            "BLACK_ICE",
-            "FREEZING_FOG",
-            "EVAP_FREEZE",
-            "FROST",
-            "DENSE_FOG",
-            "THAW_MUD",
-            "EXTREME_COLD",
-            "SEVERE_WINDCHILL",
-            "COLD_DAMP",
+            "FREEZING_RAIN",      # 0
+            "BLACK_ICE",          # 1
+            "FREEZING_FOG",       # 2
+            "EVAP_FREEZE",        # 3
+            "FROST",              # 4
+            "AIR_FREEZE_RISK",    # 5
+            "DENSE_FOG",          # 6
+            "THAW_MUD",           # 7
+            "EXTREME_COLD",       # 8
+            "SEVERE_WINDCHILL",   # 9
+            "COLD_DAMP",          # 10
         ]
 
         assert len(conditions) == len(levels) == len(codes), "Disallineamento liste allarmi!"
@@ -368,6 +374,11 @@ class WinterPhysicsEngine:
                 messages[idx] = f"RIGELO EVAPORATIVO: Aria a {t_air[idx]:.1f}°C ma bulbo umido <= 0°C su fondo bagnato. Congelamento attivo."
             elif code == "FROST":
                 messages[idx] = f"BRINA DA IRRAGGIAMENTO: Suolo a {ts:.1f}°C (Tf={t_frost[idx]:.1f}°C). Scivolosità su strisce, ponti e ombra."
+            elif code == "AIR_FREEZE_RISK":
+                messages[idx] = (
+                    f"RISCHIO GHIACCIO / GALAVERNA (Aria {t_air[idx]:.1f}°C, Suolo modello {ts:.1f}°C): "
+                    "Aria sottozero quasi satura su fondo umido/esposto. Possibili pozzanghere gelate, brina su ponti e ombre."
+                )
             elif code == "DENSE_FOG":
                 messages[idx] = f"NEBBIA FITTA: Visibilità ridotta ({int(vis_m[idx])}m) con aria a {t_air[idx]:.1f}°C. Accendere luci e attenzione a fondo umido."
             elif code == "THAW_MUD":
@@ -430,7 +441,15 @@ def prepare_icon2i_dataframe(
         df_norm["model_source"] = pd.Series("icon_2i_or_fallback", index=hourly_df.index, dtype="string")
 
     sw_rad = _pick_model_series(hourly_df, "shortwave_radiation", default_val=0.0)
-    is_inversion = (elevation_delta_m < 0) & (sw_rad < 50.0)
+    wind_kmh = _pick_model_series(hourly_df, "wind_speed_10m", default_val=0.0)
+    precip_raw = _pick_model_series(hourly_df, "precipitation", default_val=0.0)
+
+    is_inversion = (
+        (elevation_delta_m < 0)
+        & (sw_rad < 50.0)
+        & (wind_kmh < 15.0)
+        & (precip_raw < 0.5)
+    )
     effective_lapse = np.where(is_inversion, 0.0, 6.5)
     dew_lapse = np.where(is_inversion, 0.0, 2.0)
 
@@ -488,13 +507,12 @@ def prepare_icon2i_dataframe(
     diff_rad = _pick_model_series(hourly_df, "diffuse_radiation").fillna(sw_rad * 0.4)
     dir_rad = _pick_model_series(hourly_df, "direct_radiation").fillna(np.maximum(0.0, sw_rad - diff_rad))
 
-    wind_ms = _pick_model_series(hourly_df, "wind_speed_10m", default_val=0.0) / 3.6
+    wind_ms = wind_kmh / 3.6
     gusts_ms = _pick_model_series(hourly_df, "wind_gusts_10m", default_val=0.0) / 3.6
     wind_dir = _pick_model_series(hourly_df, "wind_direction_10m", default_val=0.0)
 
     snowfall_cm = _pick_model_series(hourly_df, "snowfall", default_val=0.0)
     rain_raw = _pick_model_series(hourly_df, "rain")
-    precip_raw = _pick_model_series(hourly_df, "precipitation", default_val=0.0)
     rain_fallback = pd.Series(
         np.where(snowfall_cm > 0.0, 0.0, precip_raw),
         index=hourly_df.index,
