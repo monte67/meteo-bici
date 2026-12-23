@@ -438,9 +438,14 @@ if st.session_state.get("ready"):
     # 5. SEZIONE AVANZATA NASCOSTA PER I PIÙ ESPERTI
     with st.expander("🔬 Telemetria Fisica Completa (Checkpoint ICON-2I, Punto di Brina/Rugiada, Nubi L/M/H, Pressioni Gravel)"):
         st.markdown(
-            f"**Riferimento assoluto gravel tubeless 44–45 mm alla pompa ({temp_casa}°C):** "
+            f"**Pressioni assolute alla pompa ({temp_casa}°C) — assetto rif. 44 mm / ~70 kg:** "
             f"`ANT {phys['pump_ant']} bar` | `POST {phys['pump_post']} bar` "
             f"*(Target esercizio: `{phys['target_ant']} / {phys['target_post']} bar`)*"
+        )
+        st.caption(
+            "Assetto di riferimento: gravel tubeless 44 mm, ~70 kg, base asfalto 2.30 bar. "
+            "Se usi copertoni, pesi o pressioni diverse (es. bici da corsa 28 mm a 5.5 bar), "
+            "non prendere i bar assoluti come target diretto."
         )
 
         rows_table = []
