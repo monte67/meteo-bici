@@ -8,6 +8,7 @@ import time as pytime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
+import requests
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -67,44 +68,150 @@ def _compute_cache_version() -> str:
 CACHE_VERSION = _compute_cache_version()
 
 class OverpassUnavailableError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        analyzer=None,
+        reason: str = "",
+        skipped_analyze: bool = False,
+    ):
+        super().__init__(message)
+        self.analyzer = analyzer
+        self.reason = reason
+        self.skipped_analyze = skipped_analyze
 
-OVERPASS_COOLDOWN_SEC = 90.0
+
+class OverpassIncompleteResult(RuntimeError):
+    """Trasporta risultati parziali (strade incomplete o fontanelle KO)
+    senza farli memorizzare da @st.cache_data per 12 ore."""
+    def __init__(self, analyzer, rec):
+        super().__init__("Risultato Overpass incompleto (escluso dalla cache 12h).")
+        self.analyzer = analyzer
+        self.rec = rec
+
+
+OVERPASS_COOLDOWN_HARD_SEC = 90.0   # 429, 403, 502, 503, rete, cooldown globale
+OVERPASS_COOLDOWN_SLOW_SEC = 45.0   # 504, ReadTimeout, timeout_remark
 
 
 @st.cache_resource(show_spinner=False)
 def _get_overpass_circuit_breaker() -> dict:
-    # Stato globale minimo: solo timestamp monotonic di pausa e lock (mai dati utente)
-    return {"down_until": 0.0, "lock": threading.Lock()}
+    # Solo metadati aggregati e timestamp monotonic (mai dati utente)
+    return {"down_until": 0.0, "reason": "", "lock": threading.Lock()}
 
 
-def _overpass_cooldown_remaining() -> float:
+def _overpass_cooldown_info() -> tuple[float, str]:
     state = _get_overpass_circuit_breaker()
     with state["lock"]:
-        return max(0.0, state["down_until"] - pytime.monotonic())
+        rem = max(0.0, state["down_until"] - pytime.monotonic())
+        return (rem, state["reason"]) if rem > 0 else (0.0, "")
 
 
-def _trip_overpass_cooldown(seconds: float = OVERPASS_COOLDOWN_SEC) -> None:
+def _classify_overpass_cooldown(diagnostics: list[dict]) -> tuple[float, str]:
+    failed = [d for d in (diagnostics or []) if d.get("esito") not in ("ok", "cache_hit")]
+    stati = [str(d.get("stato", "")) for d in failed]
+    counts: dict[str, int] = {}
+    for s in stati:
+        counts[s] = counts.get(s, 0) + 1
+    top = ", ".join(f"{k} x{v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1]))
+
+    hard_tokens = ("429", "403", "502", "503", "cooldown", "Connect", "ConnectionError", "SSL")
+    slow_tokens = ("504", "ReadTimeout", "timeout_remark")
+
+    if any(tok in s for s in stati for tok in hard_tokens):
+        return OVERPASS_COOLDOWN_HARD_SEC, top or "rate-limit / server offline"
+    if any(tok in s for s in stati for tok in slow_tokens):
+        return OVERPASS_COOLDOWN_SLOW_SEC, top or "mirror lenti / timeout"
+    if not stati:
+        return OVERPASS_COOLDOWN_SLOW_SEC, "risposta assente"
+    # out_of_memory / HTTP 400 / budget_esaurito possono dipendere dalla singola traccia
+    return 0.0, top
+
+
+def _trip_overpass_cooldown(seconds: float, reason: str = "") -> None:
+    if seconds <= 0:
+        return
     state = _get_overpass_circuit_breaker()
     with state["lock"]:
         now = pytime.monotonic()
-        # Se c'è già una pausa attiva, non la sposta in avanti all'infinito
         if now >= state["down_until"]:
             state["down_until"] = now + seconds
+            state["reason"] = reason
 
 
 @st.cache_data(ttl=12 * 3600, max_entries=80, show_spinner=False)
 def run_terrain_analysis(gpx_hash: str, _gpx_bytes: bytes, cache_ver: str):
-    if _overpass_cooldown_remaining() > 0:
-        raise OverpassUnavailableError("OpenStreetMap Overpass in pausa temporanea.")
     analyzer = RaceEngineerAnalyzer(_gpx_bytes)
+    rem_s, cd_reason = _overpass_cooldown_info()
+
+    if rem_s > 0:
+        # Non bloccare tracce già presenti per intero nella cache disco locale
+        cached_hit = None
+        try:
+            ck = analyzer._overpass_cache_key()
+            cached_hit = analyzer._load_overpass_cache(ck)
+        except Exception:
+            cached_hit = None
+
+        water_needed = float(analyzer.terrain_summary["total_km"]) >= max(
+            0.0, weather_core.WATER_SEARCH_INTERVAL_KM - 0.5
+        )
+        if (
+            cached_hit
+            and isinstance(cached_hit.get("roads"), list)
+            and cached_hit["roads"]
+            and (bool(cached_hit.get("water_ok")) or not water_needed)
+        ):
+            analyzer.analyze_data(use_cache=True)
+            if analyzer.overpass_ok and not analyzer.overpass_partial and not analyzer.water_error:
+                calc = RaceEngineerCalculator(analyzer.terrain_summary)
+                calc.calculate()
+                return analyzer, calc.recommendation
+
+        msg = (
+            f"OpenStreetMap Overpass in pausa temporanea (~{int(round(rem_s))} s residui)"
+            + (f" — ultimo errore: {cd_reason}" if cd_reason else ".")
+        )
+        analyzer.overpass_ok = False
+        analyzer.overpass_error = msg
+        raise OverpassUnavailableError(
+            msg,
+            analyzer=analyzer,
+            reason=cd_reason,
+            skipped_analyze=True,
+        )
+
     analyzer.analyze_data()
     if not analyzer.overpass_ok:
-        _trip_overpass_cooldown()
-        raise OverpassUnavailableError("OpenStreetMap Overpass non disponibile.")
+        cd_sec, reason = _classify_overpass_cooldown(analyzer.overpass_diagnostics)
+        _trip_overpass_cooldown(cd_sec, reason)
+        msg = analyzer.overpass_error or "OpenStreetMap Overpass non disponibile."
+        raise OverpassUnavailableError(
+            msg,
+            analyzer=analyzer,
+            reason=reason,
+            skipped_analyze=False,
+        )
+
     calc = RaceEngineerCalculator(analyzer.terrain_summary)
     calc.calculate()
+
+    # Non salvare in cache 12h risultati con strade incomplete o fontanelle fallite
+    if getattr(analyzer, "overpass_partial", False) or getattr(analyzer, "water_error", None):
+        raise OverpassIncompleteResult(analyzer, calc.recommendation)
+
     return analyzer, calc.recommendation
+
+
+def _terrain_cache_signature(analyzer) -> str:
+    stats = getattr(analyzer, "terrain_summary", {}) or {}
+    return "|".join([
+        str(bool(getattr(analyzer, "overpass_ok", False))),
+        str(bool(getattr(analyzer, "overpass_partial", False))),
+        f"{stats.get('pct_gravel', 0.0):.1f}",
+        f"{stats.get('elev_gain_m', 0)}",
+    ])
 
 
 @st.cache_data(ttl=1800, max_entries=60, show_spinner=False)
@@ -113,7 +220,7 @@ def run_weather_analysis(
     date_str: str,
     time_str: str,
     avg_speed_kmh: float,
-    osm_ok: bool,
+    terrain_sig: str,
     cache_ver: str,
     _analyzer,
     _rec,
@@ -194,7 +301,81 @@ def _is_mobile_client() -> bool:
         return bool(_MOBILE_UA_RE.search(str(ua)))
     except (AttributeError, KeyError, RuntimeError, TypeError):
         return False
-        
+
+def _format_open_meteo_error(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, requests.exceptions.Timeout):
+        return (
+            "I server meteo Open-Meteo hanno impiegato troppo tempo a rispondere (timeout).",
+            "Di solito è un picco temporaneo. Attendi 10–20 secondi e premi di nuovo **🚀 Analizza Percorso**.",
+        )
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return (
+            "Impossibile raggiungere i server meteo Open-Meteo.",
+            "Controlla la connessione o un eventuale blocco DNS/proxy, poi riprova.",
+        )
+    if isinstance(exc, requests.exceptions.HTTPError):
+        code = getattr(exc.response, "status_code", None)
+        if code == 429:
+            return (
+                "Limite di richieste raggiunto su Open-Meteo (HTTP 429).",
+                "Attendi 1–2 minuti prima di rilanciare l'analisi.",
+            )
+        if code == 400:
+            return (
+                "Richiesta meteo rifiutata da Open-Meteo (HTTP 400).",
+                "Verifica che data/ora siano nell'intervallo previsto dal modello e che la traccia abbia coordinate valide.",
+            )
+        if code in (500, 502, 503, 504):
+            return (
+                f"Errore temporaneo lato server Open-Meteo (HTTP {code}).",
+                "Riprova tra qualche minuto premendo **🚀 Analizza Percorso**.",
+            )
+        return (
+            f"Risposta HTTP inattesa da Open-Meteo (HTTP {code or 'N/D'}).",
+            "Riprova tra poco o controlla i dettagli tecnici qui sotto.",
+        )
+    if isinstance(exc, ValueError):
+        return (
+            "Risposta non valida dal servizio meteo (formato dati inatteso).",
+            "Riprova tra poco; se si ripete, controlla il dettaglio tecnico qui sotto.",
+        )
+    if isinstance(exc, requests.exceptions.RequestException):
+        return (
+            "Errore di comunicazione con i server meteo Open-Meteo.",
+            "Riprova tra qualche secondo premendo **🚀 Analizza Percorso**.",
+        )
+    return (
+        "Errore interno inatteso durante l'analisi meteo.",
+        "Copia i dettagli tecnici qui sotto per il debug.",
+    )
+
+
+def _render_overpass_diagnostics(analyzer) -> None:
+    diags = getattr(analyzer, "overpass_diagnostics", None) or []
+    err = getattr(analyzer, "overpass_error", None)
+    w_err = getattr(analyzer, "water_error", None)
+    from_cache = bool(getattr(analyzer, "overpass_from_cache", False))
+    partial = bool(getattr(analyzer, "overpass_partial", False))
+    osm_ok = bool(getattr(analyzer, "overpass_ok", False))
+
+    if not (diags or err or w_err or from_cache):
+        return
+
+    failed_count = sum(1 for d in diags if d.get("esito") not in ("ok", "cache_hit"))
+    label = (
+        f"🛠️ Diagnostica server Overpass ({failed_count} tentativi falliti/retry)"
+        if failed_count
+        else "🛠️ Diagnostica server Overpass"
+    )
+    with st.expander(label, expanded=False):
+        st.caption(f"Stato: `ok={osm_ok}` · `partial={partial}` · `from_cache={from_cache}`")
+        if err:
+            st.markdown(f"**Strade / fondo:** {err}")
+        if w_err:
+            st.markdown(f"**Fontanelle:** {w_err}")
+        if diags:
+            st.dataframe(pd.DataFrame(diags), use_container_width=True, hide_index=True)
+
 # --- BARRA LATERALE ---
 with st.sidebar:
     st.header("⚙️ Parametri Uscita")
@@ -294,6 +475,8 @@ def _reset_gpx_session() -> None:
     st.session_state.pop("applied_params", None)
     st.session_state.pop("osm_fallback_gpx_id", None)
     st.session_state.pop("osm_fallback_data", None)
+    st.session_state.pop("osm_partial_gpx_id", None)
+    st.session_state.pop("osm_partial_data", None)
 
 
 # --- CONTENUTO PRINCIPALE ---
@@ -337,11 +520,15 @@ if st.session_state.get("loaded_gpx_id") != gpx_id:
     st.session_state.pop("applied_params", None)
     st.session_state.pop("osm_fallback_gpx_id", None)
     st.session_state.pop("osm_fallback_data", None)
+    st.session_state.pop("osm_partial_gpx_id", None)
+    st.session_state.pop("osm_partial_data", None)
 
-# Se l'utente preme il pulsante, azzera solo il fallback locale della sua sessione
+# Se l'utente preme il pulsante, azzera fallback e parziali locali della sessione
 if analizza_btn and date_time_ok:
     st.session_state.pop("osm_fallback_gpx_id", None)
     st.session_state.pop("osm_fallback_data", None)
+    st.session_state.pop("osm_partial_gpx_id", None)
+    st.session_state.pop("osm_partial_data", None)
     st.session_state["ready"] = True
 
 current_params = (
@@ -374,9 +561,15 @@ if not st.session_state.get("ready") or not params_to_run:
 
 if st.session_state.get("ready"):
     with st.spinner("Analisi fondo stradale (OpenStreetMap) e previsione 4D (ICON-2I 2.2 km)..."):
+        analyzer = None
+        rec = None
+
+        # --- FASE 1: GPX + OVERPASS ---
         try:
             if st.session_state.get("osm_fallback_gpx_id") == fallback_key:
                 analyzer, rec = st.session_state["osm_fallback_data"]
+            elif st.session_state.get("osm_partial_gpx_id") == fallback_key:
+                analyzer, rec = st.session_state["osm_partial_data"]
             else:
                 try:
                     analyzer, rec = run_terrain_analysis(
@@ -384,53 +577,125 @@ if st.session_state.get("ready"):
                         _gpx_bytes=gpx_bytes,
                         cache_ver=CACHE_VERSION,
                     )
-                except OverpassUnavailableError:
-                    analyzer = RaceEngineerAnalyzer(gpx_bytes)
-                    analyzer.overpass_ok = False
-                    if not analyzer.has_elevation:
-                        analyzer._backfill_elevation_from_dem()
+                except OverpassIncompleteResult as partial_exc:
+                    analyzer, rec = partial_exc.analyzer, partial_exc.rec
+                    st.session_state["osm_partial_gpx_id"] = fallback_key
+                    st.session_state["osm_partial_data"] = (analyzer, rec)
+                except OverpassUnavailableError as osm_exc:
+                    if osm_exc.analyzer is not None:
+                        analyzer = osm_exc.analyzer
+                        # Se analyze_data() non era partito (cooldown), prova il DEM qui
+                        if osm_exc.skipped_analyze and not analyzer.has_elevation:
+                            analyzer._backfill_elevation_from_dem()
+                    else:
+                        analyzer = RaceEngineerAnalyzer(gpx_bytes)
+                        analyzer.overpass_ok = False
+                        analyzer.overpass_error = str(osm_exc)
+                        if not analyzer.has_elevation:
+                            analyzer._backfill_elevation_from_dem()
                     calc = RaceEngineerCalculator(analyzer.terrain_summary)
                     calc.calculate()
                     rec = calc.recommendation
                     st.session_state["osm_fallback_gpx_id"] = fallback_key
                     st.session_state["osm_fallback_data"] = (analyzer, rec)
+        except ValueError as exc:
+            st.error(f"File `.gpx` non valido: {exc}")
+            st.stop()
+        except Exception as exc:
+            st.error("Errore imprevisto durante la lettura della traccia GPX o l'analisi del fondo.")
+            with st.expander("Dettagli tecnici per il debug"):
+                st.code(f"{type(exc).__name__}: {exc}", language="text")
+            st.stop()
 
+        # --- FASE 2: OPEN-METEO 4D ---
+        terrain_sig = _terrain_cache_signature(analyzer)
+        try:
             plugin = run_weather_analysis(
                 gpx_hash=gpx_hash,
                 date_str=params_to_run["date_str"],
                 time_str=params_to_run["time_str"],
                 avg_speed_kmh=params_to_run["avg_speed_kmh"],
-                osm_ok=analyzer.overpass_ok,
+                terrain_sig=terrain_sig,
                 cache_ver=CACHE_VERSION,
                 _analyzer=analyzer,
                 _rec=rec,
             )
             st.session_state["applied_params"] = dict(params_to_run)
         except Exception as exc:
-            st.error(
-                "Non sono riuscito a completare l'analisi: il file `.gpx` potrebbe essere danneggiato "
-                "o non valido, oppure i server meteo non stanno rispondendo in questo momento. "
-                "Riprova tra qualche secondo premendo **Analizza Percorso** o verifica l'esportazione della traccia."
-            )
+            title, hint = _format_open_meteo_error(exc)
+            st.error(f"**{title}**\n\n{hint}")
+            if analyzer is not None and not getattr(analyzer, "overpass_ok", True):
+                st.caption("Nota: anche il rilevamento sterrato Overpass non era disponibile in questa esecuzione.")
             with st.expander("Dettagli tecnici per il debug"):
-                st.caption("Se il problema persiste, copia questo codice e mandamelo insieme al file GPX:")
-                st.code(f"{type(exc).__name__}: {exc}", language="text")
+                detail_lines = [f"{type(exc).__name__}: {exc}"]
+                resp = getattr(exc, "response", None)
+                if resp is not None:
+                    detail_lines.append(f"HTTP status: {resp.status_code}")
+                    reason = ""
+                    try:
+                        payload = resp.json()
+                        if isinstance(payload, dict):
+                            reason = str(payload.get("reason") or payload.get("error") or "")
+                    except ValueError:
+                        reason = (resp.text or "")[:200].replace("\n", " ")
+                    if reason:
+                        detail_lines.append(f"Server reason: {reason[:250]}")
+                st.code("\n".join(detail_lines), language="text")
+            _render_overpass_diagnostics(analyzer)
             st.stop()
 
-    osm_ok = getattr(plugin.parent, "overpass_ok", True)
+    osm_ok = bool(getattr(plugin.parent, "overpass_ok", False))
+    osm_partial = bool(getattr(plugin.parent, "overpass_partial", False))
+    osm_error = getattr(plugin.parent, "overpass_error", None)
+    water_error = getattr(plugin.parent, "water_error", None)
+    missing_temp_kms = getattr(plugin, "missing_temp_checkpoints", None) or []
 
-    # Avviso esplicito se i server OpenStreetMap non hanno restituito dati
-    if not osm_ok:
-        wait_s = int(round(_overpass_cooldown_remaining()))
-        retry_hint = (
-            f" Nuovo tentativo automatico possibile tra circa **{wait_s} s**."
-            if wait_s > 0
-            else " Premi **Analizza Percorso** nella barra laterale per riprovare."
+    # Blocco se Open-Meteo ha risposto 200 ma senza temperature utilizzabili
+    if not getattr(plugin, "weather_checkpoints", None):
+        km_txt = (
+            f" (checkpoint senza dati ai km: {', '.join(f'{k:.1f}' for k in missing_temp_kms)})"
+            if missing_temp_kms
+            else ""
         )
+        st.error(
+            "**Open-Meteo non ha restituito temperature valide per questa uscita**"
+            f"{km_txt}. Controlla data/ora o riprova tra qualche minuto."
+        )
+        _render_overpass_diagnostics(plugin.parent)
+        st.stop()
+
+    if not osm_ok:
+        wait_s, _ = _overpass_cooldown_info()
+        retry_hint = (
+            f" Nuovo tentativo automatico possibile tra circa **{int(round(wait_s))} s**."
+            if wait_s > 0
+            else " Premi **🚀 Analizza Percorso** nella barra laterale per riprovare."
+        )
+        cause_line = f"\n\n*Dettaglio:* {osm_error}" if osm_error else ""
         st.warning(
-            "⚠️ **Server cartografici OpenStreetMap temporaneamente non disponibili:** il rilevamento automatico dello sterrato "
-            "non è riuscito (il fondo viene mostrato come asfalto neutro). Le previsioni meteo e la compensazione termica restano attive."
-            f"{retry_hint}"
+            "⚠️ **Server cartografici OpenStreetMap non disponibili:** il rilevamento automatico dello sterrato "
+            "non è riuscito (il fondo viene mostrato come asfalto neutro). Previsioni meteo e compensazione termica restano attive."
+            f"{retry_hint}{cause_line}"
+        )
+    elif osm_partial:
+        cause_line = f"\n\n*Dettaglio:* {osm_error}" if osm_error else ""
+        st.warning(
+            "⚠️ **Copertura sterrato parziale (OpenStreetMap):** alcuni tratti della traccia non hanno ricevuto risposta da Overpass "
+            "e sono mostrati come asfalto provvisorio. I tratti già scaricati restano in cache: premi **🚀 Analizza Percorso** "
+            "per ritentare solo i settori mancanti."
+            f"{cause_line}"
+        )
+
+    if osm_ok and water_error:
+        st.info(
+            "💧 **Fontanelle non completamente recuperate:** OpenStreetMap ha restituito un errore sulla ricerca acqua potabile. "
+            "Fondo, meteo e pressioni restano validi."
+        )
+
+    if missing_temp_kms:
+        st.warning(
+            "⚠️ **Previsione meteo incompleta:** nessun modello ha fornito temperature valide ai km "
+            f"{', '.join(f'{k:.1f}' for k in missing_temp_kms)} (checkpoint saltati)."
         )
 
     applied_params = st.session_state["applied_params"]
@@ -475,16 +740,17 @@ if st.session_state.get("ready"):
                 "Percorso & Dislivello",
                 f"{stats['total_km']:.1f} km · {elev_lbl}",
             )
+            partial_suffix = " (parziale)" if osm_partial else ""
             if not osm_ok:
                 st.caption("Fondo: N/D (OSM offline)")
             elif stats["pct_gravel"] > 0:
-                st.caption(f"Fondo: {stats['pct_gravel']:.0f}% sterrato")
+                st.caption(f"Fondo: {stats['pct_gravel']:.0f}% sterrato{partial_suffix}")
             else:
-                st.caption("Fondo: 100% asfalto")
+                st.caption(f"Fondo: 100% asfalto{partial_suffix}")
             if ele_source == "dem":
                 st.caption("Quota stimata da modello terreno")
             elif not has_ele:
-                st.caption("GPX senza dati di altimetria")
+                st.caption("GPX senza quote (recupero DEM non riuscito)")
 
     with m2:
         with st.container(border=True):
@@ -500,10 +766,12 @@ if st.session_state.get("ready"):
                 "Correzione Pressione",
                 f"{phys['delta_meteo_bar']:+.2f} bar",
             )
-            if osm_ok:
-                st.caption(f"Con fondo: {phys['delta_total_bar']:+.2f} bar ({phys['delta_total_pct']:+.0f}%)")
-            else:
+            if not osm_ok:
                 st.caption("Solo meteo (fondo N/D)")
+            elif osm_partial:
+                st.caption(f"Con fondo: {phys['delta_total_bar']:+.2f} bar (parziale)")
+            else:
+                st.caption(f"Con fondo: {phys['delta_total_bar']:+.2f} bar ({phys['delta_total_pct']:+.0f}%)")
 
     lens_parts = briefing["main_lens"].split(" (", 1)
     lens_title = lens_parts[0]
@@ -590,3 +858,6 @@ if st.session_state.get("ready"):
             })
 
         st.dataframe(pd.DataFrame(rows_table), use_container_width=True, hide_index=True)
+        
+    # 6. DIAGNOSTICA TECNICA OVERPASS (sempre fuori dall'expander sopra)
+    _render_overpass_diagnostics(plugin.parent)
