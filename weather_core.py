@@ -66,7 +66,9 @@ OVERPASS_READ_TIMEOUT_S = 25.0       # +7s sopra server_t per coda/transfer
 OVERPASS_TOTAL_BUDGET_S = 120.0
 OVERPASS_MIN_REMAINING_S = 8.0
 OVERPASS_INTER_BATCH_SLEEP_S = 0.35
-OVERPASS_MAX_COOLDOWN_WAIT_S = 10.0
+OVERPASS_MAX_COOLDOWN_WAIT_S = 22.0
+OVERPASS_504_FAST_S = 5.0
+OVERPASS_504_TIMEOUT_S = 12.0
 
 OVERPASS_CACHE_VERSION = "v3_around_chunked"
 OVERPASS_CACHE_TTL_DAYS = 30
@@ -951,8 +953,11 @@ class RaceEngineerAnalyzer:
                     pass
 
     @staticmethod
-    def _summarize_overpass_errors(diagnostics, fallback_msg=None):
-        failed = [d for d in (diagnostics or []) if d.get("esito") not in ("ok", "cache_hit")]
+    def _summarize_overpass_errors(diagnostics, fallback_msg=None, *, prefix=None):
+        rows = list(diagnostics or [])
+        if prefix:
+            rows = [d for d in rows if str(d.get("batch", "")).startswith(prefix)]
+        failed = [d for d in rows if d.get("esito") not in ("ok", "cache_hit", "wait")]
         if not failed:
             return fallback_msg
         counts = {}
@@ -963,16 +968,26 @@ class RaceEngineerAnalyzer:
         hints = []
         if any("429" in k for k in counts):
             hints.append("rate-limit server (attendi 1–2 min e riprova; i chunk riusciti restano in cache)")
-        if any(k in ("HTTP 504", "ReadTimeout", "timeout_remark") for k in counts):
+        if any(k in ("HTTP 504", "HTTP 504_timeout", "ReadTimeout", "timeout_remark") for k in counts):
             hints.append("mirror lenti o query ancora pesante (se succede anche su 3 km conviene valutare bbox)")
+        if any(k in ("HTTP 504_fast", "HTTP 502", "HTTP 503") for k in counts):
+            hints.append("mirror saturi o temporaneamente non disponibili")
+        if "HTTP 504_intermedio" in counts:
+            hints.append("timeout gateway intermedio (nessuna bisection)")
         if any("out_of_memory" in k for k in counts):
             hints.append("memoria Overpass superata sul tratto")
         if any(k in ("HTTP 403", "HTTP 400") for k in counts):
             hints.append("richiesta rifiutata (controlla User-Agent, IP condiviso o sintassi query)")
         if any(x in k for k in counts for x in ("Connect", "SSL", "ConnectionError")):
             hints.append("problemi di rete/connessione verso il server")
-        if any("cooldown" in k for k in counts):
+        if "budget_esaurito" in counts:
+            hints.append("budget temporale esaurito")
+        if "cooldown_skip_globale" in counts:
+            hints.append("batch saltati per blocco globale cooldown")
+        if "cooldown_attivo" in counts:
             hints.append("tutti i pool temporaneamente bloccati")
+        if "saltato_strade_fallite" in counts:
+            hints.append("fontanelle non interrogate (strade fallite 0/N)")
         hint_str = f" — probabile causa: {'; '.join(hints)}." if hints else "."
         return f"Errori rilevati: {', '.join(parts)}{hint_str}"
 
@@ -1035,10 +1050,12 @@ class RaceEngineerAnalyzer:
         }
 
         deadline = time.monotonic() + OVERPASS_TOTAL_BUDGET_S
-        hard_cooldowns = {}      # 429, 502, 503, 4xx, errori rete
-        timeout_cooldowns = {}   # 504, ReadTimeout, timeout_remark (bypassabili su bisection)
+        all_urls = [(p, u, urls) for p, urls in OVERPASS_POOLS for u in urls]
+        hard_cooldowns = {}      # per URL (intero pool solo su 429): 429, 502, 503, 504 (<12s), 4xx, rete
+        timeout_cooldowns = {}   # per URL: 504 lungo (>=12s), ReadTimeout, timeout_remark (bypassabili su bisection)
         last_pool_idx = {"i": 0}
-        main_de_toggle = {"i": 0}
+        pool_toggles = {}        # rotazione interna per pool multi-URL (es. main_de)
+        cooldown_wait_rem = {"v": OVERPASS_MAX_COOLDOWN_WAIT_S}
         errors = []
         water_errors = []
         diagnostics = []
@@ -1046,13 +1063,6 @@ class RaceEngineerAnalyzer:
 
         session = requests.Session()
         try:
-            def _pick_url_for_pool(urls):
-                if len(urls) == 1:
-                    return urls[0]
-                u = urls[main_de_toggle["i"] % len(urls)]
-                main_de_toggle["i"] += 1
-                return u
-
             def _record_diag(label, url, stato, esito, elapsed_s=0.0, n_clauses=0, n_verts=0, q_bytes=0, detail=""):
                 diagnostics.append({
                     "batch": label,
@@ -1066,13 +1076,25 @@ class RaceEngineerAnalyzer:
                     "dettaglio": detail[:180],
                 })
 
-            def _pool_ready_at(pool, ignore_timeout_cd):
-                t_h = hard_cooldowns.get(pool, 0.0)
+            def _url_ready_at(url, ignore_timeout_cd):
+                t_h = hard_cooldowns.get(url, 0.0)
                 if ignore_timeout_cd:
                     return t_h
-                return max(t_h, timeout_cooldowns.get(pool, 0.0))
+                return max(t_h, timeout_cooldowns.get(url, 0.0))
+
+            def _pick_url_for_pool(pool, urls, tried_urls, now, ignore_timeout_cd):
+                n_u = len(urls)
+                start = pool_toggles.get(pool, 0) % n_u
+                for offset in range(n_u):
+                    idx = (start + offset) % n_u
+                    u = urls[idx]
+                    if u not in tried_urls and _url_ready_at(u, ignore_timeout_cd) <= now:
+                        pool_toggles[pool] = (idx + 1) % n_u
+                        return u
+                return None
 
             def _query_once(query_builder, *, allow_empty, can_bisect, label, clauses, is_bisected=False):
+                tried_urls = set()
                 tried_pools = set()
                 n_pools = len(OVERPASS_POOLS)
                 local_errs = []
@@ -1080,7 +1102,7 @@ class RaceEngineerAnalyzer:
                 n_clauses = len(clauses)
                 n_verts = sum(int(c.get("n_verts", 0)) for c in clauses)
 
-                while len(tried_pools) < n_pools:
+                while len(tried_urls) < len(all_urls):
                     rem = deadline - time.monotonic()
                     if rem < OVERPASS_MIN_REMAINING_S:
                         msg = f"{label}: budget esaurito ({OVERPASS_TOTAL_BUDGET_S:.0f}s)"
@@ -1090,28 +1112,66 @@ class RaceEngineerAnalyzer:
 
                     now = time.monotonic()
                     ordered = OVERPASS_POOLS[last_pool_idx["i"]:] + OVERPASS_POOLS[:last_pool_idx["i"]]
-                    candidates = [
-                        (p, urls) for p, urls in ordered
-                        if p not in tried_pools and _pool_ready_at(p, is_bisected) <= now
-                    ]
-                    if not candidates:
-                        remaining = [(p, urls) for p, urls in ordered if p not in tried_pools]
+
+                    chosen = None
+                    # 1) Pool non ancora provati, con almeno un mirror pronto
+                    for p, urls in ordered:
+                        if p in tried_pools:
+                            continue
+                        u = _pick_url_for_pool(p, urls, tried_urls, now, is_bisected)
+                        if u is not None:
+                            chosen = (p, u, urls)
+                            break
+
+                    # 2) Mirror fratelli pronti in pool già provati (es. overpass-api.de dopo 502 su lz4)
+                    if chosen is None:
+                        for p, urls in ordered:
+                            u = _pick_url_for_pool(p, urls, tried_urls, now, is_bisected)
+                            if u is not None:
+                                chosen = (p, u, urls)
+                                break
+
+                    # 3) Nessun mirror pronto: attesa minima tra i mirror non ancora provati
+                    if chosen is None:
+                        remaining = [
+                            (p, u, urls, _url_ready_at(u, is_bisected))
+                            for p, urls in ordered
+                            for u in urls
+                            if u not in tried_urls
+                        ]
                         if not remaining:
                             break
-                        candidates = sorted(remaining, key=lambda x: _pool_ready_at(x[0], is_bisected))
-                        wait_s = max(0.0, _pool_ready_at(candidates[0][0], is_bisected) - now)
-                        if wait_s > OVERPASS_MAX_COOLDOWN_WAIT_S:
-                            msg = f"{label}: tutti i pool in cooldown (min {wait_s:.0f}s)"
+                        remaining.sort(key=lambda x: (x[3], 1 if x[0] in tried_pools else 0))
+                        p, u, urls, ready_at = remaining[0]
+                        wait_s = max(0.0, ready_at - now)
+                        eff_cap = min(OVERPASS_MAX_COOLDOWN_WAIT_S, cooldown_wait_rem["v"])
+                        if wait_s > eff_cap:
+                            msg = f"{label}: tutti i mirror in cooldown (min {wait_s:.1f}s, attesa residua {eff_cap:.1f}s)"
                             local_errs.append(msg)
                             _record_diag(label, "", "cooldown_attivo", "failed", 0.0, n_clauses, n_verts, 0, msg)
-                            if all(hard_cooldowns.get(p, 0.0) - now > OVERPASS_MAX_COOLDOWN_WAIT_S for p, _ in OVERPASS_POOLS):
+                            if all(
+                                hard_cooldowns.get(u2, 0.0) - now > eff_cap
+                                for _, u2, _ in all_urls
+                            ):
                                 stop_all_hard_cooldown["v"] = True
                             break
-                        if wait_s > 0 and (deadline - time.monotonic() - wait_s) >= OVERPASS_MIN_REMAINING_S:
+                        if wait_s > 0:
+                            if (deadline - time.monotonic() - wait_s) < OVERPASS_MIN_REMAINING_S:
+                                msg = f"{label}: budget esaurito durante attesa cooldown ({wait_s:.1f}s)"
+                                local_errs.append(msg)
+                                _record_diag(label, "", "budget_esaurito", "failed", 0.0, n_clauses, n_verts, 0, msg)
+                                return None, "budget", local_errs
                             time.sleep(wait_s)
+                            cooldown_wait_rem["v"] = max(0.0, cooldown_wait_rem["v"] - wait_s)
+                            _record_diag(
+                                label, u, "cooldown_wait", "wait", wait_s, n_clauses, n_verts, 0,
+                                f"attesa cooldown; residuo={cooldown_wait_rem['v']:.1f}s"
+                            )
+                        pool_toggles[p] = (urls.index(u) + 1) % len(urls)
+                        chosen = (p, u, urls)
 
-                    pool, urls = candidates[0]
-                    url = _pick_url_for_pool(urls)
+                    pool, url, pool_urls = chosen
+                    tried_urls.add(url)
                     tried_pools.add(pool)
 
                     rem = deadline - time.monotonic()
@@ -1133,14 +1193,14 @@ class RaceEngineerAnalyzer:
                         elapsed = time.monotonic() - t0
                     except requests.exceptions.ReadTimeout:
                         elapsed = time.monotonic() - t0
-                        timeout_cooldowns[pool] = time.monotonic() + 20.0
+                        timeout_cooldowns[url] = time.monotonic() + 20.0
                         saw_size_or_timeout = True
                         local_errs.append(f"{self._short_host(url)} ({label}, read={read_t:.0f}s): ReadTimeout")
                         _record_diag(label, url, "ReadTimeout", "retry", elapsed, n_clauses, n_verts, q_bytes, f"read_t={read_t:.0f}s")
                         continue
                     except requests.RequestException as exc:
                         elapsed = time.monotonic() - t0
-                        hard_cooldowns[pool] = time.monotonic() + 20.0
+                        hard_cooldowns[url] = time.monotonic() + 20.0
                         ename = type(exc).__name__
                         local_errs.append(f"{self._short_host(url)} ({label}): {ename}: {exc}")
                         _record_diag(label, url, ename, "retry", elapsed, n_clauses, n_verts, q_bytes, str(exc))
@@ -1152,26 +1212,53 @@ class RaceEngineerAnalyzer:
                             ra_s = max(15.0, min(120.0, float(ra_raw)))
                         except (TypeError, ValueError):
                             ra_s = 45.0
-                        hard_cooldowns[pool] = time.monotonic() + ra_s
-                        local_errs.append(f"{self._short_host(url)} ({label}): HTTP 429 (cooldown {ra_s:.0f}s)")
+                        cd_until = time.monotonic() + ra_s
+                        for u_pool in pool_urls:
+                            hard_cooldowns[u_pool] = cd_until
+                        tried_urls.update(pool_urls)
+                        local_errs.append(f"{self._short_host(url)} ({label}): HTTP 429 (cooldown pool {ra_s:.0f}s)")
                         _record_diag(label, url, "HTTP 429", "retry", elapsed, n_clauses, n_verts, q_bytes, f"Retry-After={ra_s:.0f}s")
                         continue
 
                     if resp.status_code == 504:
-                        timeout_cooldowns[pool] = time.monotonic() + 20.0
-                        saw_size_or_timeout = True
-                        local_errs.append(f"{self._short_host(url)} ({label}): HTTP 504")
-                        _record_diag(label, url, "HTTP 504", "retry", elapsed, n_clauses, n_verts, q_bytes, "gateway timeout")
+                        if elapsed >= OVERPASS_504_TIMEOUT_S:
+                            timeout_cooldowns[url] = time.monotonic() + 20.0
+                            saw_size_or_timeout = True
+                            local_errs.append(
+                                f"{self._short_host(url)} ({label}, {elapsed:.1f}s): HTTP 504 (timeout query)"
+                            )
+                            _record_diag(
+                                label, url, "HTTP 504_timeout", "retry", elapsed, n_clauses, n_verts, q_bytes,
+                                f"gateway timeout lungo (>={OVERPASS_504_TIMEOUT_S:.0f}s): candidato bisection"
+                            )
+                        elif elapsed < OVERPASS_504_FAST_S:
+                            hard_cooldowns[url] = time.monotonic() + 20.0
+                            local_errs.append(
+                                f"{self._short_host(url)} ({label}, {elapsed:.2f}s): HTTP 504 rapido (mirror saturo)"
+                            )
+                            _record_diag(
+                                label, url, "HTTP 504_fast", "retry", elapsed, n_clauses, n_verts, q_bytes,
+                                f"rifiuto gateway/saturo (<{OVERPASS_504_FAST_S:.0f}s): no bisection"
+                            )
+                        else:
+                            hard_cooldowns[url] = time.monotonic() + 20.0
+                            local_errs.append(
+                                f"{self._short_host(url)} ({label}, {elapsed:.1f}s): HTTP 504 intermedio (no bisection)"
+                            )
+                            _record_diag(
+                                label, url, "HTTP 504_intermedio", "retry", elapsed, n_clauses, n_verts, q_bytes,
+                                f"fascia intermedia ({OVERPASS_504_FAST_S:.0f}-{OVERPASS_504_TIMEOUT_S:.0f}s): no bisection"
+                            )
                         continue
 
                     if resp.status_code in (502, 503):
-                        hard_cooldowns[pool] = time.monotonic() + 20.0
+                        hard_cooldowns[url] = time.monotonic() + 20.0
                         local_errs.append(f"{self._short_host(url)} ({label}): HTTP {resp.status_code}")
                         _record_diag(label, url, f"HTTP {resp.status_code}", "retry", elapsed, n_clauses, n_verts, q_bytes, "")
                         continue
 
                     if resp.status_code != 200:
-                        hard_cooldowns[pool] = time.monotonic() + 15.0
+                        hard_cooldowns[url] = time.monotonic() + 15.0
                         snippet = (resp.text or "")[:120].replace("\n", " ")
                         local_errs.append(f"{self._short_host(url)} ({label}): HTTP {resp.status_code} ({snippet})")
                         _record_diag(label, url, f"HTTP {resp.status_code}", "retry", elapsed, n_clauses, n_verts, q_bytes, snippet)
@@ -1199,13 +1286,13 @@ class RaceEngineerAnalyzer:
                             return None, "size_timeout", local_errs
                         continue
                     if "timed out" in remark_l or "timeout" in remark_l:
-                        timeout_cooldowns[pool] = time.monotonic() + 20.0
+                        timeout_cooldowns[url] = time.monotonic() + 20.0
                         saw_size_or_timeout = True
                         local_errs.append(f"{self._short_host(url)} ({label}): {remark}")
                         _record_diag(label, url, "timeout_remark", "retry", elapsed, n_clauses, n_verts, q_bytes, remark)
                         continue
                     if "error" in remark_l or "too busy" in remark_l:
-                        hard_cooldowns[pool] = time.monotonic() + 15.0
+                        hard_cooldowns[url] = time.monotonic() + 15.0
                         local_errs.append(f"{self._short_host(url)} ({label}): {remark}")
                         _record_diag(label, url, "overpass_error", "retry", elapsed, n_clauses, n_verts, q_bytes, remark)
                         continue
@@ -1220,7 +1307,8 @@ class RaceEngineerAnalyzer:
                         _record_diag(label, url, "vuoto", "retry", elapsed, n_clauses, n_verts, q_bytes, "0 elementi")
                         continue
 
-                    timeout_cooldowns.pop(pool, None)
+                    hard_cooldowns.pop(url, None)
+                    timeout_cooldowns.pop(url, None)
                     for idx, (p_name, _) in enumerate(OVERPASS_POOLS):
                         if p_name == pool:
                             last_pool_idx["i"] = (idx + 1) % n_pools
@@ -1300,8 +1388,22 @@ class RaceEngineerAnalyzer:
 
             road_elements = []
             road_ok_batches = 0
+            n_r = len(road_batches)
             for b_idx, batch in enumerate(road_batches, start=1):
                 if stop_all_hard_cooldown["v"]:
+                    rem_r = road_batches[b_idx - 1:]
+                    span_r = f"road#{b_idx}" if len(rem_r) == 1 else f"road#{b_idx}-{n_r}"
+                    r_msg = (
+                        f"{span_r}: {len(rem_r)}/{n_r} batch stradali saltati "
+                        f"(blocco globale cooldown attivo su tutti i mirror)"
+                    )
+                    errors.append(r_msg)
+                    _record_diag(
+                        span_r, "", "cooldown_skip_globale", "skipped", 0.0,
+                        sum(len(b) for b in rem_r),
+                        sum(int(c.get("n_verts", 0)) for b in rem_r for c in b),
+                        0, r_msg,
+                    )
                     break
                 if _fetch_batch_recursive(
                     batch, self._build_road_query, kind="road", allow_empty=False,
@@ -1312,6 +1414,28 @@ class RaceEngineerAnalyzer:
 
             # Se le strade sono fallite 0/N, non sprecare tempo/quota sulle fontane
             if road_batches and road_ok_batches == 0 and not road_elements:
+                if water_batches:
+                    n_w = len(water_batches)
+                    span_w = "water#1" if n_w == 1 else f"water#1-{n_w}"
+                    if stop_all_hard_cooldown["v"]:
+                        w_state = "cooldown_skip_globale"
+                        w_msg = (
+                            f"{span_w}: ricerca fontanelle saltata "
+                            f"(blocco globale cooldown attivo su tutti i mirror)"
+                        )
+                    else:
+                        w_state = "saltato_strade_fallite"
+                        w_msg = (
+                            f"{span_w}: ricerca fontanelle saltata "
+                            f"(batch stradali falliti 0/{len(road_batches)})"
+                        )
+                    water_errors.append(w_msg)
+                    _record_diag(
+                        span_w, "", w_state, "skipped", 0.0,
+                        sum(len(b) for b in water_batches),
+                        sum(int(c.get("n_verts", 0)) for b in water_batches for c in b),
+                        0, w_msg,
+                    )
                 return {
                     "road_elements": [],
                     "water_elements": [],
@@ -1319,16 +1443,30 @@ class RaceEngineerAnalyzer:
                     "road_total_batches": len(road_batches),
                     "water_ok": False,
                     "road_errors": errors,
-                    "water_errors": [],
+                    "water_errors": water_errors,
                     "diagnostics": diagnostics,
                 }
 
             water_elements = []
             water_ok = True
-            if water_batches and not stop_all_hard_cooldown["v"]:
+            if water_batches:
                 water_ok_batches = 0
+                n_w = len(water_batches)
                 for b_idx, batch in enumerate(water_batches, start=1):
                     if stop_all_hard_cooldown["v"]:
+                        rem_w = water_batches[b_idx - 1:]
+                        span_w = f"water#{b_idx}" if len(rem_w) == 1 else f"water#{b_idx}-{n_w}"
+                        w_msg = (
+                            f"{span_w}: {len(rem_w)}/{n_w} batch fontanelle saltati "
+                            f"(blocco globale cooldown attivo su tutti i mirror)"
+                        )
+                        water_errors.append(w_msg)
+                        _record_diag(
+                            span_w, "", "cooldown_skip_globale", "skipped", 0.0,
+                            sum(len(b) for b in rem_w),
+                            sum(int(c.get("n_verts", 0)) for b in rem_w for c in b),
+                            0, w_msg,
+                        )
                         break
                     if _fetch_batch_recursive(
                         batch, self._build_water_query, kind="water", allow_empty=True,
@@ -1336,9 +1474,7 @@ class RaceEngineerAnalyzer:
                         out_list=water_elements, err_list=water_errors,
                     ):
                         water_ok_batches += 1
-                water_ok = (water_ok_batches == len(water_batches))
-            elif water_batches and stop_all_hard_cooldown["v"]:
-                water_ok = False
+                water_ok = (water_ok_batches == n_w)
 
             return {
                 "road_elements": road_elements,
@@ -1401,7 +1537,7 @@ class RaceEngineerAnalyzer:
                 water_ok = res_w["water_ok"]
                 if res_w["water_errors"]:
                     tail_w = " | ".join(res_w["water_errors"][-3:])
-                    summary_w = self._summarize_overpass_errors(self.overpass_diagnostics)
+                    summary_w = self._summarize_overpass_errors(self.overpass_diagnostics, prefix="water#")
                     self.water_error = f"{summary_w} | {tail_w}" if summary_w else tail_w
                 if use_cache and water_ok:
                     self._save_overpass_cache(cache_key, road_elements, water_elements, True)
@@ -1412,7 +1548,9 @@ class RaceEngineerAnalyzer:
             water_elements = res["water_elements"]
             water_ok = res["water_ok"]
             if res["water_errors"]:
-                self.water_error = " | ".join(res["water_errors"][-3:])
+                tail_w = " | ".join(res["water_errors"][-3:])
+                summary_w = self._summarize_overpass_errors(self.overpass_diagnostics, prefix="water#")
+                self.water_error = f"{summary_w} | {tail_w}" if summary_w else tail_w
 
             if (res["road_ok_batches"] == 0 and res["road_total_batches"] > 0 and not road_elements) or (
                 res["road_total_batches"] > 0 and not road_elements
@@ -1422,7 +1560,7 @@ class RaceEngineerAnalyzer:
                     if res["road_errors"]
                     else "Nessuna risposta valida da Overpass."
                 )
-                summary = self._summarize_overpass_errors(self.overpass_diagnostics)
+                summary = self._summarize_overpass_errors(self.overpass_diagnostics, prefix="road#")
                 self.overpass_error = f"{summary} | {base_msg}" if summary else base_msg
                 return
 
@@ -1430,7 +1568,7 @@ class RaceEngineerAnalyzer:
             if res["road_ok_batches"] < res["road_total_batches"]:
                 self.overpass_partial = True
                 tail = " | ".join(res["road_errors"][-4:])
-                summary = self._summarize_overpass_errors(self.overpass_diagnostics)
+                summary = self._summarize_overpass_errors(self.overpass_diagnostics, prefix="road#")
                 summary_part = f"{summary} | " if summary else ""
                 self.overpass_error = (
                     f"Copertura parziale ({res['road_ok_batches']}/{res['road_total_batches']} batch): "
