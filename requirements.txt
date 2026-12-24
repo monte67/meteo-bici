@@ -6,4 +6,4 @@ pandas
 numpy
 scipy
 requests
-shapely
+shapely>=2.0
