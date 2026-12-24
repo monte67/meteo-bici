@@ -3,6 +3,12 @@ import math
 import re
 import html
 import time
+import gzip
+import zlib
+import hashlib
+import json
+import tempfile
+from pathlib import Path
 import gpxpy
 import pandas as pd
 import numpy as np
@@ -37,14 +43,37 @@ PAVED_SURFACES = [
 WATER_SEARCH_INTERVAL_KM = 20.0
 WATER_SEARCH_RADIUS_M = 500.0
 
-OVERPASS_CHUNK_BASE_KM = 7.0
-OVERPASS_MAX_BBOXES = 25
-OVERPASS_BBOX_MARGIN_DEG = 0.002
-OVERPASS_SERVER_TIMEOUT_S = 17
-OVERPASS_CONNECT_TIMEOUT_S = 3.5
-OVERPASS_READ_TIMEOUT_S = 20.0
-OVERPASS_TOTAL_BUDGET_S = 80.0
-OVERPASS_MIN_REMAINING_S = 8.0
+OVERPASS_ROAD_SIMPLIFY_TOL_M = 15.0
+OVERPASS_ROAD_AROUND_M = 65          # 15m tol + 30m matcher + ~0.7m rounding + ~19m margine
+OVERPASS_ROAD_CLAUSE_MAX_KM = 3.0    # clausole corte = prefiltro bbox interno piccolo
+OVERPASS_ROAD_CLAUSE_MAX_VERTS = 35
+OVERPASS_ROAD_BATCH_KM = 25.0        # ~4 batch su 100 km
+OVERPASS_ROAD_MAX_BISECT_DEPTH = 2
+
+OVERPASS_WATER_SIMPLIFY_TOL_M = 40.0
+OVERPASS_WATER_AROUND_M = 550        # 40m tol + 500m raggio + 10m margine
+OVERPASS_WATER_CLAUSE_MAX_KM = 8.0
+OVERPASS_WATER_CLAUSE_MAX_VERTS = 35
+OVERPASS_WATER_BATCH_KM = 40.0
+
+OVERPASS_SERVER_TIMEOUT_S = 25
+OVERPASS_CONNECT_TIMEOUT_S = 6.0
+OVERPASS_READ_TIMEOUT_S = 40.0       # +15s sopra server_t per coda/transfer
+OVERPASS_TOTAL_BUDGET_S = 160.0
+OVERPASS_MIN_REMAINING_S = 10.0
+OVERPASS_INTER_BATCH_SLEEP_S = 0.35
+
+OVERPASS_CACHE_VERSION = "v2_around"
+OVERPASS_CACHE_TTL_DAYS = 30
+OVERPASS_CACHE_DIR = Path(tempfile.gettempdir()) / "weather_core_overpass_cache"
+
+# (url, pool_id): overpass-api.de e lz4 condividono backend/quota -> stesso pool
+OVERPASS_MIRRORS = [
+    ("https://overpass-api.de/api/interpreter", "main_de"),
+    ("https://overpass.private.coffee/api/interpreter", "private_coffee"),
+    ("https://overpass.kumi.systems/api/interpreter", "kumi"),
+    ("https://lz4.overpass-api.de/api/interpreter", "main_de"),
+]
 
 CURRENT_MODEL = "ICON-2I Primary (2.2km) + Fallback D2/Globale"
 MIN_ABSOLUTE_PRESSURE_BAR = 1.80
@@ -408,6 +437,9 @@ class RaceEngineerAnalyzer:
         self.all_water_nodes = []
         self.overpass_ok = False
         self.overpass_error = None
+        self.overpass_partial = False
+        self.overpass_from_cache = False
+        self.water_error = None
 
     @staticmethod
     def _smooth_ele_by_distance(ele_vals, cum_dist_m, half_window_m=50.0, passes=2):
@@ -620,147 +652,498 @@ class RaceEngineerAnalyzer:
         self.has_elevation = True
         self.elevation_source = "dem"
         return True
+    @staticmethod
+    def _build_around_clauses(
+        lats,
+        lons,
+        cum_km,
+        lat0_deg,
+        lon0_deg,
+        *,
+        start_km=0.0,
+        tol_m=15.0,
+        max_clause_km=3.0,
+        max_verts=35,
+        radius_m=65,
+    ):
+        lats = np.asarray(lats, dtype=float)
+        lons = np.asarray(lons, dtype=float)
+        cum_km = np.asarray(cum_km, dtype=float)
+        if len(lats) == 0 or float(cum_km[-1]) < float(start_km):
+            return []
 
-    def analyze_data(self):
+        if start_km > 0.0:
+            start_idx = max(0, int(np.searchsorted(cum_km, start_km, side="left")) - 1)
+            lats = lats[start_idx:]
+            lons = lons[start_idx:]
+            cum_km = cum_km[start_idx:]
+            if len(lats) == 0:
+                return []
+
+        m_per_lat = 111320.0
+        m_per_lon = 111320.0 * math.cos(math.radians(lat0_deg))
+        xs = (lons - lon0_deg) * m_per_lon
+        ys = (lats - lat0_deg) * m_per_lat
+
+        if len(lats) == 1:
+            return [{
+                "km_start": float(cum_km[0]),
+                "km_end": float(cum_km[0]),
+                "around": f"(around:{int(radius_m)},{lats[0]:.5f},{lons[0]:.5f})",
+            }]
+
+        clauses = []
+        start = 0
+        n = len(lats)
+        while start < n - 1:
+            target_km = cum_km[start] + max_clause_km
+            end = int(np.searchsorted(cum_km, target_km, side="right"))
+            end = max(start + 1, min(end, n - 1))
+
+            seg_xy = list(zip(xs[start : end + 1], ys[start : end + 1]))
+            try:
+                simp = LineString(seg_xy).simplify(tol_m, preserve_topology=False)
+                coords = list(simp.coords) if hasattr(simp, "coords") else seg_xy
+            except Exception:
+                coords = seg_xy
+
+            if len(coords) < 2:
+                coords = [seg_xy[0], seg_xy[-1]]
+
+            if len(coords) <= max_verts:
+                slices = [coords]
+            else:
+                step = max(2, max_verts - 1)
+                slices = [coords[k : k + max_verts] for k in range(0, len(coords) - 1, step)]
+                if len(slices[-1]) < 2:
+                    slices[-1] = coords[-2:]
+
+            for ch in slices:
+                ll_str = ",".join(
+                    f"{lat0_deg + y / m_per_lat:.5f},{lon0_deg + x / m_per_lon:.5f}"
+                    for x, y in ch
+                )
+                clauses.append({
+                    "km_start": float(cum_km[start]),
+                    "km_end": float(cum_km[end]),
+                    "around": f"(around:{int(radius_m)},{ll_str})",
+                })
+            start = end
+
+        return clauses
+
+    @staticmethod
+    def _group_clauses_by_km(clauses, target_batch_km):
+        if not clauses:
+            return []
+        batches = []
+        cur = [clauses[0]]
+        batch_start = clauses[0]["km_start"]
+        for c in clauses[1:]:
+            if (c["km_end"] - batch_start) > target_batch_km and cur:
+                batches.append(cur)
+                cur = [c]
+                batch_start = c["km_start"]
+            else:
+                cur.append(c)
+        if cur:
+            batches.append(cur)
+        return batches
+
+    @staticmethod
+    def _build_road_query(batch_clauses, server_t):
+        excl = (
+            "^(motorway|motorway_link|trunk|trunk_link|steps|proposed|construction|"
+            "abandoned|razed|disused|corridor|elevator|platform|bus_guideway|raceway|escape|virtual)$"
+        )
+        lines = [
+            f'way["highway"]["highway"!~"{excl}"]{c["around"]};'
+            for c in batch_clauses
+        ]
+        return (
+            f"[out:json][timeout:{int(server_t)}];\n"
+            "(\n  " + "\n  ".join(lines) + "\n)->.w;\n"
+            "(\n"
+            '  way.w["highway"~"^(primary|secondary|tertiary|residential|service|track|path|bridleway)$"];\n'
+            '  way.w["surface"];\n'
+            ");\n"
+            "out tags geom qt;"
+        )
+
+    def _overpass_cache_key(self):
+        n = len(self.df)
+        sample_idx = np.linspace(0, n - 1, min(n, 250), dtype=int) if n > 0 else np.array([], dtype=int)
+        lats = self.df["lat"].to_numpy(dtype=float)
+        lons = self.df["lon"].to_numpy(dtype=float)
+        pts = [
+            [round(float(lats[i]), 4), round(float(lons[i]), 4)]
+            for i in sample_idx
+        ]
+        total_km = round(float(self.df["cum_dist_km"].iloc[-1]), 1) if n > 0 else 0.0
+        payload = [
+            OVERPASS_CACHE_VERSION,
+            int(OVERPASS_ROAD_AROUND_M),
+            int(OVERPASS_WATER_AROUND_M),
+            round(float(OVERPASS_ROAD_SIMPLIFY_TOL_M), 1),
+            round(float(OVERPASS_WATER_SIMPLIFY_TOL_M), 1),
+            float(WATER_SEARCH_INTERVAL_KM),
+            total_km,
+            pts,
+        ]
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:24]
+
+    @staticmethod
+    def _prune_overpass_cache():
+        if not OVERPASS_CACHE_DIR.exists():
+            return 0
+        now_s = time.time()
+        ttl_s = OVERPASS_CACHE_TTL_DAYS * 86400
+        removed = 0
+        for p in OVERPASS_CACHE_DIR.iterdir():
+            if not p.is_file():
+                continue
+            try:
+                age_s = now_s - p.stat().st_mtime
+                if (p.suffix == ".gz" and age_s > ttl_s) or (p.suffix == ".tmp" and age_s > 3600):
+                    p.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                pass
+        return removed
+
+    @staticmethod
+    def clear_overpass_cache():
+        if not OVERPASS_CACHE_DIR.exists():
+            return 0
+        removed = 0
+        for p in OVERPASS_CACHE_DIR.iterdir():
+            if p.is_file() and p.suffix in (".gz", ".tmp"):
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
+
+    @staticmethod
+    def _load_overpass_cache(cache_key):
+        path = OVERPASS_CACHE_DIR / f"{cache_key}.json.gz"
+        try:
+            if not path.exists():
+                return None
+            if (time.time() - path.stat().st_mtime) > OVERPASS_CACHE_TTL_DAYS * 86400:
+                path.unlink(missing_ok=True)
+                return None
+            with gzip.open(path, "rb") as f:
+                data = json.loads(f.read())
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError, EOFError, zlib.error):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+    @classmethod
+    def _save_overpass_cache(cls, cache_key, road_elements, water_elements, water_ok):
+        tmp_path = None
+        try:
+            OVERPASS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            path = OVERPASS_CACHE_DIR / f"{cache_key}.json.gz"
+            payload = {
+                "roads": road_elements,
+                "water": water_elements,
+                "water_ok": bool(water_ok),
+            }
+            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            with tempfile.NamedTemporaryFile(dir=OVERPASS_CACHE_DIR, suffix=".tmp", delete=False) as tf:
+                tmp_path = Path(tf.name)
+                with gzip.GzipFile(fileobj=tf, mode="wb", compresslevel=5) as gz:
+                    gz.write(raw)
+            tmp_path.replace(path)
+            tmp_path = None
+            cls._prune_overpass_cache()
+        except (OSError, TypeError, ValueError):
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _build_water_query(batch_clauses, server_t):
+        lines = [f'node["amenity"="drinking_water"]{c["around"]};' for c in batch_clauses]
+        return (
+            f"[out:json][timeout:{int(server_t)}];\n"
+            "(\n  " + "\n  ".join(lines) + "\n);\n"
+            "out body qt;"
+        )
+    
+    def _fetch_overpass_elements(self, lat0_deg, lon0_deg, *, need_roads=True, need_water=True):
+        lats = self.df["lat"].to_numpy(dtype=float)
+        lons = self.df["lon"].to_numpy(dtype=float)
+        cum_km = self.df["cum_dist_km"].to_numpy(dtype=float)
+
+        road_batches = (
+            self._group_clauses_by_km(
+                self._build_around_clauses(
+                    lats, lons, cum_km, lat0_deg, lon0_deg,
+                    start_km=0.0,
+                    tol_m=OVERPASS_ROAD_SIMPLIFY_TOL_M,
+                    max_clause_km=OVERPASS_ROAD_CLAUSE_MAX_KM,
+                    max_verts=OVERPASS_ROAD_CLAUSE_MAX_VERTS,
+                    radius_m=OVERPASS_ROAD_AROUND_M,
+                ),
+                OVERPASS_ROAD_BATCH_KM,
+            )
+            if need_roads
+            else []
+        )
+
+        water_start_km = max(0.0, WATER_SEARCH_INTERVAL_KM - 0.5)
+        water_batches = (
+            self._group_clauses_by_km(
+                self._build_around_clauses(
+                    lats, lons, cum_km, lat0_deg, lon0_deg,
+                    start_km=water_start_km,
+                    tol_m=OVERPASS_WATER_SIMPLIFY_TOL_M,
+                    max_clause_km=OVERPASS_WATER_CLAUSE_MAX_KM,
+                    max_verts=OVERPASS_WATER_CLAUSE_MAX_VERTS,
+                    radius_m=OVERPASS_WATER_AROUND_M,
+                ),
+                OVERPASS_WATER_BATCH_KM,
+            )
+            if need_water
+            else []
+        )
+
+        headers = {
+            "User-Agent": "WeatherCoreBikeApp/2.0 (personal-route-analyzer)",
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+
+        deadline = time.monotonic() + OVERPASS_TOTAL_BUDGET_S
+        cooldowns = {}
+        last_pool_idx = {"i": 0}
+        errors = []
+        water_errors = []
+
+        session = requests.Session()
+        try:
+            def _query_once(query_builder, *, allow_empty, can_bisect, label):
+                tried_pools = set()
+                n_pools = len({p for _, p in OVERPASS_MIRRORS})
+                local_errs = []
+
+                while len(tried_pools) < n_pools:
+                    rem = deadline - time.monotonic()
+                    if rem < OVERPASS_MIN_REMAINING_S:
+                        local_errs.append(f"{label}: budget esaurito ({OVERPASS_TOTAL_BUDGET_S:.0f}s)")
+                        return None, "budget", local_errs
+
+                    now = time.monotonic()
+                    ordered = OVERPASS_MIRRORS[last_pool_idx["i"]:] + OVERPASS_MIRRORS[:last_pool_idx["i"]]
+                    candidates = [
+                        (u, p) for u, p in ordered
+                        if p not in tried_pools and cooldowns.get(p, 0.0) <= now
+                    ]
+                    if not candidates:
+                        remaining = [(u, p) for u, p in ordered if p not in tried_pools]
+                        if not remaining:
+                            break
+                        candidates = sorted(remaining, key=lambda x: cooldowns.get(x[1], 0.0))
+                        wait_s = min(6.0, max(0.0, cooldowns.get(candidates[0][1], 0.0) - now))
+                        if wait_s > 0 and (deadline - time.monotonic() - wait_s) >= OVERPASS_MIN_REMAINING_S:
+                            time.sleep(wait_s)
+
+                    url, pool = candidates[0]
+                    tried_pools.add(pool)
+
+                    rem = deadline - time.monotonic()
+                    attempt_cap = min(OVERPASS_CONNECT_TIMEOUT_S + OVERPASS_READ_TIMEOUT_S, rem)
+                    connect_t = min(OVERPASS_CONNECT_TIMEOUT_S, max(2.0, attempt_cap * 0.20))
+                    read_t = min(OVERPASS_READ_TIMEOUT_S, max(8.0, attempt_cap - connect_t))
+                    server_t = max(5, min(OVERPASS_SERVER_TIMEOUT_S, int(read_t) - 10))
+                    query = query_builder(server_t)
+
+                    try:
+                        resp = session.post(
+                            url,
+                            data={"data": query},
+                            headers=headers,
+                            timeout=(connect_t, read_t),
+                        )
+                    except requests.exceptions.ReadTimeout:
+                        cooldowns[pool] = time.monotonic() + 25.0
+                        local_errs.append(f"{url} ({label}, read={read_t:.0f}s): ReadTimeout")
+                        if can_bisect:
+                            return None, "size_timeout", local_errs
+                        continue
+                    except requests.RequestException as exc:
+                        cooldowns[pool] = time.monotonic() + 20.0
+                        local_errs.append(f"{url} ({label}): {exc}")
+                        continue
+
+                    if resp.status_code == 429:
+                        ra_raw = resp.headers.get("Retry-After", "")
+                        try:
+                            ra_s = max(15.0, min(120.0, float(ra_raw)))
+                        except (TypeError, ValueError):
+                            ra_s = 45.0
+                        cooldowns[pool] = time.monotonic() + ra_s
+                        local_errs.append(f"{url} ({label}): HTTP 429 (cooldown {ra_s:.0f}s)")
+                        continue
+
+                    if resp.status_code == 504:
+                        cooldowns[pool] = time.monotonic() + 25.0
+                        local_errs.append(f"{url} ({label}): HTTP 504")
+                        if can_bisect:
+                            return None, "size_timeout", local_errs
+                        continue
+
+                    if resp.status_code in (502, 503):
+                        cooldowns[pool] = time.monotonic() + 20.0
+                        local_errs.append(f"{url} ({label}): HTTP {resp.status_code}")
+                        continue
+
+                    if resp.status_code != 200:
+                        cooldowns[pool] = time.monotonic() + 15.0
+                        local_errs.append(f"{url} ({label}): HTTP {resp.status_code}")
+                        continue
+
+                    try:
+                        candidate = resp.json()
+                    except ValueError:
+                        local_errs.append(f"{url} ({label}): JSON non valido")
+                        continue
+
+                    if not isinstance(candidate, dict):
+                        local_errs.append(f"{url} ({label}): JSON radice non dict")
+                        continue
+
+                    remark = str(candidate.get("remark") or "").strip()
+                    remark_l = remark.lower()
+                    if any(tok in remark_l for tok in ("timed out", "timeout", "out of memory")):
+                        local_errs.append(f"{url} ({label}): {remark}")
+                        if can_bisect:
+                            return None, "size_timeout", local_errs
+                        continue
+                    if "error" in remark_l or "too busy" in remark_l:
+                        cooldowns[pool] = time.monotonic() + 15.0
+                        local_errs.append(f"{url} ({label}): {remark}")
+                        continue
+
+                    elements = candidate.get("elements")
+                    if not isinstance(elements, list):
+                        local_errs.append(f"{url} ({label}): campo elements assente")
+                        continue
+                    if not elements and not allow_empty:
+                        local_errs.append(f"{url} ({label}): nessun elemento restituito")
+                        continue
+
+                    try:
+                        ok_idx = OVERPASS_MIRRORS.index((url, pool))
+                        last_pool_idx["i"] = (ok_idx + 1) % len(OVERPASS_MIRRORS)
+                    except ValueError:
+                        last_pool_idx["i"] = (last_pool_idx["i"] + 1) % len(OVERPASS_MIRRORS)
+                    if OVERPASS_INTER_BATCH_SLEEP_S > 0:
+                        time.sleep(OVERPASS_INTER_BATCH_SLEEP_S)
+                    return elements, "ok", []
+
+                return None, "failed", local_errs
+
+            def _fetch_batch_recursive(clauses, query_fn, *, allow_empty, label, depth, max_depth, out_list, err_list):
+                can_bisect = (len(clauses) >= 2) and (depth < max_depth)
+                elems, status, local_errs = _query_once(
+                    lambda srv_t: query_fn(clauses, srv_t),
+                    allow_empty=allow_empty,
+                    can_bisect=can_bisect,
+                    label=label,
+                )
+                if status == "ok":
+                    out_list.extend(elems)
+                    return True
+                if status == "size_timeout" and can_bisect and (deadline - time.monotonic()) >= OVERPASS_MIN_REMAINING_S:
+                    mid = len(clauses) // 2
+                    ok_l = _fetch_batch_recursive(
+                        clauses[:mid], query_fn, allow_empty=allow_empty,
+                        label=f"{label}a", depth=depth + 1, max_depth=max_depth,
+                        out_list=out_list, err_list=err_list,
+                    )
+                    ok_r = _fetch_batch_recursive(
+                        clauses[mid:], query_fn, allow_empty=allow_empty,
+                        label=f"{label}b", depth=depth + 1, max_depth=max_depth,
+                        out_list=out_list, err_list=err_list,
+                    )
+                    return ok_l and ok_r
+                err_list.extend(local_errs)
+                return False
+
+            road_elements = []
+            road_ok_batches = 0
+            for b_idx, batch in enumerate(road_batches, start=1):
+                ok_b = _fetch_batch_recursive(
+                    batch,
+                    self._build_road_query,
+                    allow_empty=False,
+                    label=f"road#{b_idx}",
+                    depth=0,
+                    max_depth=OVERPASS_ROAD_MAX_BISECT_DEPTH,
+                    out_list=road_elements,
+                    err_list=errors,
+                )
+                if ok_b:
+                    road_ok_batches += 1
+
+            water_elements = []
+            water_ok = True
+            if water_batches:
+                water_ok_batches = 0
+                for b_idx, batch in enumerate(water_batches, start=1):
+                    ok_w = _fetch_batch_recursive(
+                        batch,
+                        self._build_water_query,
+                        allow_empty=True,
+                        label=f"water#{b_idx}",
+                        depth=0,
+                        max_depth=1,
+                        out_list=water_elements,
+                        err_list=water_errors,
+                    )
+                    if ok_w:
+                        water_ok_batches += 1
+                water_ok = (water_ok_batches == len(water_batches))
+
+            return {
+                "road_elements": road_elements,
+                "water_elements": water_elements,
+                "road_ok_batches": road_ok_batches,
+                "road_total_batches": len(road_batches),
+                "water_ok": water_ok,
+                "road_errors": errors,
+                "water_errors": water_errors,
+            }
+        finally:
+            session.close()
+
+    def analyze_data(self, use_cache=True):
         if self.df.empty:
             return
 
         # Se il GPX non ha tag <ele>, prova a ricostruire le quote dal DEM prima di analizzare il fondo
         if not self.has_elevation:
             self._backfill_elevation_from_dem()
-            
+
         self.overpass_ok = False
+        self.overpass_partial = False
+        self.overpass_from_cache = False
         self.overpass_error = None
+        self.water_error = None
         self.all_water_nodes = []
         self.smart_water_stops = []
-
-        total_km = (
-            float(self.df["cum_dist_km"].iloc[-1])
-            if "cum_dist_km" in self.df.columns and len(self.df) > 0
-            else 0.0
-        )
-        chunk_dist_km = (
-            max(OVERPASS_CHUNK_BASE_KM, total_km / OVERPASS_MAX_BBOXES)
-            if total_km > 0
-            else OVERPASS_CHUNK_BASE_KM
-        )
-
-        bboxes = []
-        margin = OVERPASS_BBOX_MARGIN_DEG
-        chunk_points = []
-        last_km = 0.0
-        n_pts = len(self.df)
-
-        for i, (lat, lon, cum_km) in enumerate(
-            zip(
-                self.df["lat"].to_numpy(dtype=float),
-                self.df["lon"].to_numpy(dtype=float),
-                self.df["cum_dist_km"].to_numpy(dtype=float),
-            )
-        ):
-            chunk_points.append((lat, lon))
-            if (cum_km - last_km) >= chunk_dist_km or i == n_pts - 1:
-                lats = [p[0] for p in chunk_points]
-                lons = [p[1] for p in chunk_points]
-                bboxes.append(
-                    f"({min(lats) - margin:.5f},{min(lons) - margin:.5f},"
-                    f"{max(lats) + margin:.5f},{max(lons) + margin:.5f})"
-                )
-                last_km = cum_km
-                chunk_points = [(lat, lon)]
-
-        query_elements = []
-        for bbox in bboxes:
-            query_elements.append(
-                f'way["highway"]["highway"!~"^(motorway|motorway_link|trunk|trunk_link|steps)$"]{bbox};'
-            )
-            query_elements.append(f'node["amenity"="drinking_water"]{bbox};')
-
-        query_body = "".join(query_elements)
-
-        overpass_urls = [
-            "https://overpass-api.de/api/interpreter",
-            "https://overpass.private.coffee/api/interpreter",
-            "https://lz4.overpass-api.de/api/interpreter",
-            "https://overpass.kumi.systems/api/interpreter",
-        ]
-
-        headers = {
-            "User-Agent": "WeatherCoreBikeApp/1.0",
-            "Accept": "application/json",
-            "Content-Type": "application/x-www-form-urlencoded",
-        }
-
-        data = None
-        errors = []
-        deadline = time.monotonic() + OVERPASS_TOTAL_BUDGET_S
-        n_mirrors = len(overpass_urls)
-
-        for idx, url in enumerate(overpass_urls):
-            remaining = deadline - time.monotonic()
-            if remaining < OVERPASS_MIN_REMAINING_S:
-                errors.append(
-                    f"Budget complessivo esaurito ({OVERPASS_TOTAL_BUDGET_S:.0f}s): "
-                    "tentativi sui mirror residui interrotti"
-                )
-                break
-
-            mirrors_left = n_mirrors - idx
-            attempt_budget = min(
-                OVERPASS_CONNECT_TIMEOUT_S + OVERPASS_READ_TIMEOUT_S,
-                max(OVERPASS_MIN_REMAINING_S, remaining / mirrors_left),
-            )
-            connect_t = min(OVERPASS_CONNECT_TIMEOUT_S, attempt_budget * 0.25)
-            read_t = min(OVERPASS_READ_TIMEOUT_S, attempt_budget - connect_t)
-            server_t = max(5, min(OVERPASS_SERVER_TIMEOUT_S, int(read_t) - 3))
-
-            query = f"""
-            [out:json][timeout:{server_t}];
-            (
-              {query_body}
-            );
-            out geom;
-            """
-
-            try:
-                response = requests.post(
-                    url,
-                    data={"data": query},
-                    headers=headers,
-                    timeout=(connect_t, read_t),
-                )
-                if response.status_code != 200:
-                    errors.append(f"{url}: HTTP {response.status_code}")
-                    continue
-
-                candidate = response.json()
-                if not isinstance(candidate, dict):
-                    errors.append(f"{url}: JSON non valido")
-                    continue
-
-                remark = str(candidate.get("remark") or "").strip()
-                remark_l = remark.lower()
-                if any(tok in remark_l for tok in ("error", "timed out", "timeout", "out of memory")):
-                    errors.append(f"{url}: {remark}")
-                    continue
-
-                elements = candidate.get("elements")
-                if not isinstance(elements, list) or not elements:
-                    errors.append(f"{url}: nessun elemento restituito")
-                    continue
-
-                data = candidate
-                self.overpass_ok = True
-                break
-            except (requests.RequestException, ValueError) as exc:
-                errors.append(
-                    f"{url} (conn={connect_t:.1f}s, read={read_t:.1f}s, srv={server_t}s): {exc}"
-                )
-                continue
-
-        if not data:
-            self.overpass_error = " | ".join(errors) if errors else "Nessuna risposta valida da Overpass."
-            return
 
         lat0_deg = float(self.df["lat"].mean())
         lon0_deg = float(self.df["lon"].mean())
@@ -770,57 +1153,135 @@ class RaceEngineerAnalyzer:
         def to_xy_m(lat, lon):
             return ((lon - lon0_deg) * m_per_deg_lon, (lat - lat0_deg) * m_per_deg_lat)
 
+        water_threshold_km = max(0.0, WATER_SEARCH_INTERVAL_KM - 0.5)
+        total_km_track = float(self.df["cum_dist_km"].iloc[-1])
+        cache_key = self._overpass_cache_key() if use_cache else None
+        cached = self._load_overpass_cache(cache_key) if cache_key else None
+
+        road_elements = []
+        water_elements = []
+        water_ok = False
+
+        if cached and isinstance(cached.get("roads"), list) and cached["roads"]:
+            road_elements = cached["roads"]
+            water_elements = cached.get("water", []) if isinstance(cached.get("water"), list) else []
+            water_ok = bool(cached.get("water_ok", False))
+            self.overpass_ok = True
+            self.overpass_from_cache = True
+            # Se in cache mancavano solo le fontanelle, ritenta solo quelle
+            if not water_ok and total_km_track >= water_threshold_km:
+                res_w = self._fetch_overpass_elements(lat0_deg, lon0_deg, need_roads=False, need_water=True)
+                water_elements = res_w["water_elements"]
+                water_ok = res_w["water_ok"]
+                if res_w["water_errors"]:
+                    self.water_error = " | ".join(res_w["water_errors"][-3:])
+                if use_cache and water_ok:
+                    self._save_overpass_cache(cache_key, road_elements, water_elements, True)
+        else:
+            res = self._fetch_overpass_elements(lat0_deg, lon0_deg, need_roads=True, need_water=True)
+            road_elements = res["road_elements"]
+            water_elements = res["water_elements"]
+            water_ok = res["water_ok"]
+            if res["water_errors"]:
+                self.water_error = " | ".join(res["water_errors"][-3:])
+
+            if res["road_ok_batches"] == 0 and res["road_total_batches"] > 0 and not road_elements:
+                self.overpass_error = (
+                    " | ".join(res["road_errors"][-6:])
+                    if res["road_errors"]
+                    else "Nessuna risposta valida da Overpass."
+                )
+                return
+
+            self.overpass_ok = True
+            if res["road_ok_batches"] < res["road_total_batches"]:
+                self.overpass_partial = True
+                tail = " | ".join(res["road_errors"][-4:])
+                self.overpass_error = (
+                    f"Copertura parziale ({res['road_ok_batches']}/{res['road_total_batches']} batch): {tail}"
+                )
+            elif use_cache:
+                dedup_roads = []
+                cache_seen_w = set()
+                for el in road_elements:
+                    wid = el.get("id")
+                    if wid is not None:
+                        if wid in cache_seen_w:
+                            continue
+                        cache_seen_w.add(wid)
+                    dedup_roads.append(el)
+                dedup_water = []
+                cache_seen_n = set()
+                for el in water_elements:
+                    nid = el.get("id")
+                    if nid is not None:
+                        if nid in cache_seen_n:
+                            continue
+                        cache_seen_n.add(nid)
+                    dedup_water.append(el)
+                self._save_overpass_cache(cache_key, dedup_roads, dedup_water, water_ok)
+
         paved_lines = []
         gravel_lines = []
         gravel_grades = []
+        seen_way_ids = set()
         seen_water_ids = set()
 
-        for el in data.get("elements", []):
-            el_type = el.get("type")
+        for el in road_elements:
+            if el.get("type") != "way":
+                continue
+            wid = el.get("id")
+            if wid is not None:
+                if wid in seen_way_ids:
+                    continue
+                seen_way_ids.add(wid)
+
             tags = el.get("tags", {})
+            geom = el.get("geometry")
+            if not geom or len(geom) < 2:
+                continue
+            path_coords = [
+                to_xy_m(pt["lat"], pt["lon"])
+                for pt in geom
+                if pt and pt.get("lat") is not None and pt.get("lon") is not None
+            ]
+            if len(path_coords) < 2:
+                continue
 
-            if el_type == "node":
-                if tags.get("amenity") == "drinking_water":
-                    nid = el.get("id")
-                    if nid is not None and nid in seen_water_ids:
-                        continue
-                    lat, lon = el.get("lat"), el.get("lon")
-                    if lat is not None and lon is not None:
-                        self.all_water_nodes.append([lat, lon])
-                        if nid is not None:
-                            seen_water_ids.add(nid)
+            line_geom = LineString(path_coords)
+            surface = tags.get("surface", "unknown")
+            highway = tags.get("highway", "unknown")
 
-            elif el_type == "way":
-                geom = el.get("geometry")
-                if not geom or len(geom) < 2:
-                    continue
-                path_coords = [
-                    to_xy_m(pt["lat"], pt["lon"])
-                    for pt in geom
-                    if pt and pt.get("lat") is not None and pt.get("lon") is not None
-                ]
-                if len(path_coords) < 2:
-                    continue
+            is_explicitly_paved = surface in PAVED_SURFACES
+            is_major_road = highway in ["primary", "secondary", "tertiary", "residential", "service"]
+            is_explicitly_gravel = surface in [
+                "gravel", "fine_gravel", "dirt", "earth", "ground",
+                "unpaved", "compacted", "sand", "rock", "stones", "mud"
+            ]
+            is_offroad_way = highway in ["track", "path", "bridleway"]
 
-                line_geom = LineString(path_coords)
-                surface = tags.get("surface", "unknown")
-                highway = tags.get("highway", "unknown")
+            if is_explicitly_paved:
+                paved_lines.append(line_geom)
+            elif is_explicitly_gravel or is_offroad_way:
+                gravel_lines.append(line_geom)
+                gravel_grades.append(self._determine_grade(tags))
+            elif is_major_road:
+                paved_lines.append(line_geom)
 
-                is_explicitly_paved = surface in PAVED_SURFACES
-                is_major_road = highway in ["primary", "secondary", "tertiary", "residential", "service"]
-                is_explicitly_gravel = surface in [
-                    "gravel", "fine_gravel", "dirt", "earth", "ground",
-                    "unpaved", "compacted", "sand", "rock", "stones", "mud"
-                ]
-                is_offroad_way = highway in ["track", "path", "bridleway"]
-
-                if is_explicitly_paved:
-                    paved_lines.append(line_geom)
-                elif is_explicitly_gravel or is_offroad_way:
-                    gravel_lines.append(line_geom)
-                    gravel_grades.append(self._determine_grade(tags))
-                elif is_major_road:
-                    paved_lines.append(line_geom)
+        for el in water_elements:
+            if el.get("type") != "node":
+                continue
+            tags = el.get("tags", {})
+            if tags.get("amenity") != "drinking_water":
+                continue
+            nid = el.get("id")
+            if nid is not None and nid in seen_water_ids:
+                continue
+            lat, lon = el.get("lat"), el.get("lon")
+            if lat is not None and lon is not None:
+                self.all_water_nodes.append([lat, lon])
+                if nid is not None:
+                    seen_water_ids.add(nid)
 
         paved_tree = STRtree(paved_lines) if paved_lines else None
         gravel_tree = STRtree(gravel_lines) if gravel_lines else None
