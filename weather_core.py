@@ -43,36 +43,43 @@ PAVED_SURFACES = [
 WATER_SEARCH_INTERVAL_KM = 20.0
 WATER_SEARCH_RADIUS_M = 500.0
 
-OVERPASS_ROAD_SIMPLIFY_TOL_M = 15.0
-OVERPASS_ROAD_AROUND_M = 65          # 15m tol + 30m matcher + ~0.7m rounding + ~19m margine
+OVERPASS_ROAD_SIMPLIFY_TOL_M = 25.0
+OVERPASS_ROAD_AROUND_M = 65          # 25m tol + 30m matcher + ~0.7m rounding + ~9.3m margine
 OVERPASS_ROAD_CLAUSE_MAX_KM = 3.0    # clausole corte = prefiltro bbox interno piccolo
 OVERPASS_ROAD_CLAUSE_MAX_VERTS = 35
-OVERPASS_ROAD_BATCH_KM = 25.0        # ~4 batch su 100 km
-OVERPASS_ROAD_MAX_BISECT_DEPTH = 2
+OVERPASS_ROAD_BATCH_KM = 6.5         # ~2 clausole da 3 km (vicino alla taglia che reggeva)
+OVERPASS_ROAD_MAX_BATCH_CLAUSES = 2
+OVERPASS_ROAD_MAX_BATCH_VERTS = 70
+OVERPASS_ROAD_MAX_BISECT_DEPTH = 1   # 6.5 km -> 3 km se tutti i pool vanno in timeout
 
 OVERPASS_WATER_SIMPLIFY_TOL_M = 40.0
 OVERPASS_WATER_AROUND_M = 550        # 40m tol + 500m raggio + 10m margine
 OVERPASS_WATER_CLAUSE_MAX_KM = 8.0
 OVERPASS_WATER_CLAUSE_MAX_VERTS = 35
-OVERPASS_WATER_BATCH_KM = 40.0
+OVERPASS_WATER_BATCH_KM = 20.0
+OVERPASS_WATER_MAX_BATCH_CLAUSES = 3
+OVERPASS_WATER_MAX_BATCH_VERTS = 80
 
-OVERPASS_SERVER_TIMEOUT_S = 25
+OVERPASS_SERVER_TIMEOUT_S = 18
 OVERPASS_CONNECT_TIMEOUT_S = 6.0
-OVERPASS_READ_TIMEOUT_S = 40.0       # +15s sopra server_t per coda/transfer
-OVERPASS_TOTAL_BUDGET_S = 160.0
-OVERPASS_MIN_REMAINING_S = 10.0
+OVERPASS_READ_TIMEOUT_S = 25.0       # +7s sopra server_t per coda/transfer
+OVERPASS_TOTAL_BUDGET_S = 120.0
+OVERPASS_MIN_REMAINING_S = 8.0
 OVERPASS_INTER_BATCH_SLEEP_S = 0.35
+OVERPASS_MAX_COOLDOWN_WAIT_S = 10.0
 
-OVERPASS_CACHE_VERSION = "v2_around"
+OVERPASS_CACHE_VERSION = "v3_around_chunked"
 OVERPASS_CACHE_TTL_DAYS = 30
 OVERPASS_CACHE_DIR = Path(tempfile.gettempdir()) / "weather_core_overpass_cache"
 
-# (url, pool_id): overpass-api.de e lz4 condividono backend/quota -> stesso pool
-OVERPASS_MIRRORS = [
-    ("https://overpass-api.de/api/interpreter", "main_de"),
-    ("https://overpass.private.coffee/api/interpreter", "private_coffee"),
-    ("https://overpass.kumi.systems/api/interpreter", "kumi"),
-    ("https://lz4.overpass-api.de/api/interpreter", "main_de"),
+# Rotazione equa a 3 pool distinti; main_de alterna overpass-api.de e lz4 internamente
+OVERPASS_POOLS = [
+    ("main_de", [
+        "https://overpass-api.de/api/interpreter",
+        "https://lz4.overpass-api.de/api/interpreter",
+    ]),
+    ("private_coffee", ["https://overpass.private.coffee/api/interpreter"]),
+    ("kumi", ["https://overpass.kumi.systems/api/interpreter"]),
 ]
 
 CURRENT_MODEL = "ICON-2I Primary (2.2km) + Fallback D2/Globale"
@@ -440,6 +447,7 @@ class RaceEngineerAnalyzer:
         self.overpass_partial = False
         self.overpass_from_cache = False
         self.water_error = None
+        self.overpass_diagnostics = []
 
     @staticmethod
     def _smooth_ele_by_distance(ele_vals, cum_dist_m, half_window_m=50.0, passes=2):
@@ -686,11 +694,12 @@ class RaceEngineerAnalyzer:
         ys = (lats - lat0_deg) * m_per_lat
 
         if len(lats) == 1:
-            return [{
-                "km_start": float(cum_km[0]),
-                "km_end": float(cum_km[0]),
-                "around": f"(around:{int(radius_m)},{lats[0]:.5f},{lons[0]:.5f})",
-            }]
+         return [{
+             "km_start": float(cum_km[0]),
+             "km_end": float(cum_km[0]),
+             "n_verts": 1,
+             "around": f"(around:{int(radius_m)},{lats[0]:.5f},{lons[0]:.5f})",
+         }]
 
         clauses = []
         start = 0
@@ -726,6 +735,7 @@ class RaceEngineerAnalyzer:
                 clauses.append({
                     "km_start": float(cum_km[start]),
                     "km_end": float(cum_km[end]),
+                    "n_verts": len(ch),
                     "around": f"(around:{int(radius_m)},{ll_str})",
                 })
             start = end
@@ -733,19 +743,26 @@ class RaceEngineerAnalyzer:
         return clauses
 
     @staticmethod
-    def _group_clauses_by_km(clauses, target_batch_km):
+    def _group_clauses_by_km(clauses, target_batch_km, *, max_clauses=None, max_verts=None):
         if not clauses:
             return []
         batches = []
         cur = [clauses[0]]
         batch_start = clauses[0]["km_start"]
+        cur_verts = int(clauses[0].get("n_verts", 0))
         for c in clauses[1:]:
-            if (c["km_end"] - batch_start) > target_batch_km and cur:
+            c_verts = int(c.get("n_verts", 0))
+            over_km = (c["km_end"] - batch_start) > target_batch_km
+            over_clauses = (max_clauses is not None) and (len(cur) >= max_clauses)
+            over_verts = (max_verts is not None) and (cur_verts + c_verts > max_verts)
+            if cur and (over_km or over_clauses or over_verts):
                 batches.append(cur)
                 cur = [c]
                 batch_start = c["km_start"]
+                cur_verts = c_verts
             else:
                 cur.append(c)
+                cur_verts += c_verts
         if cur:
             batches.append(cur)
         return batches
@@ -872,6 +889,94 @@ class RaceEngineerAnalyzer:
                     pass
 
     @staticmethod
+    def _short_host(url):
+        return url.split("//", 1)[-1].split("/", 1)[0]
+
+    @staticmethod
+    def _chunk_cache_key(kind, batch_clauses):
+        # Esclude [timeout:...] così server_t dinamico non cambia l'hash
+        payload = [
+            OVERPASS_CACHE_VERSION,
+            kind,
+            [c["around"] for c in batch_clauses],
+        ]
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return f"chunk_{kind}_{hashlib.sha256(raw).hexdigest()[:24]}"
+
+    @staticmethod
+    def _chunk_cache_fresh(cache_key):
+        path = OVERPASS_CACHE_DIR / f"{cache_key}.json.gz"
+        try:
+            return path.exists() and (time.time() - path.stat().st_mtime) <= OVERPASS_CACHE_TTL_DAYS * 86400
+        except OSError:
+            return False
+
+    @staticmethod
+    def _load_chunk_cache(cache_key):
+        path = OVERPASS_CACHE_DIR / f"{cache_key}.json.gz"
+        try:
+            if not path.exists():
+                return None
+            if (time.time() - path.stat().st_mtime) > OVERPASS_CACHE_TTL_DAYS * 86400:
+                path.unlink(missing_ok=True)
+                return None
+            with gzip.open(path, "rb") as f:
+                data = json.loads(f.read())
+            return data if isinstance(data, list) else None
+        except (OSError, ValueError, EOFError, zlib.error):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+    @staticmethod
+    def _save_chunk_cache(cache_key, elements):
+        tmp_path = None
+        try:
+            OVERPASS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            path = OVERPASS_CACHE_DIR / f"{cache_key}.json.gz"
+            raw = json.dumps(elements, separators=(",", ":")).encode("utf-8")
+            with tempfile.NamedTemporaryFile(dir=OVERPASS_CACHE_DIR, suffix=".tmp", delete=False) as tf:
+                tmp_path = Path(tf.name)
+                with gzip.GzipFile(fileobj=tf, mode="wb", compresslevel=5) as gz:
+                    gz.write(raw)
+            tmp_path.replace(path)
+            tmp_path = None
+        except (OSError, TypeError, ValueError):
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _summarize_overpass_errors(diagnostics, fallback_msg=None):
+        failed = [d for d in (diagnostics or []) if d.get("esito") not in ("ok", "cache_hit")]
+        if not failed:
+            return fallback_msg
+        counts = {}
+        for d in failed:
+            tag = d.get("stato", "errore")
+            counts[tag] = counts.get(tag, 0) + 1
+        parts = [f"{k} (x{v})" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])]
+        hints = []
+        if any("429" in k for k in counts):
+            hints.append("rate-limit server (attendi 1–2 min e riprova; i chunk riusciti restano in cache)")
+        if any(k in ("HTTP 504", "ReadTimeout", "timeout_remark") for k in counts):
+            hints.append("mirror lenti o query ancora pesante (se succede anche su 3 km conviene valutare bbox)")
+        if any("out_of_memory" in k for k in counts):
+            hints.append("memoria Overpass superata sul tratto")
+        if any(k in ("HTTP 403", "HTTP 400") for k in counts):
+            hints.append("richiesta rifiutata (controlla User-Agent, IP condiviso o sintassi query)")
+        if any(x in k for k in counts for x in ("Connect", "SSL", "ConnectionError")):
+            hints.append("problemi di rete/connessione verso il server")
+        if any("cooldown" in k for k in counts):
+            hints.append("tutti i pool temporaneamente bloccati")
+        hint_str = f" — probabile causa: {'; '.join(hints)}." if hints else "."
+        return f"Errori rilevati: {', '.join(parts)}{hint_str}"
+
+    @staticmethod
     def _build_water_query(batch_clauses, server_t):
         lines = [f'node["amenity"="drinking_water"]{c["around"]};' for c in batch_clauses]
         return (
@@ -880,7 +985,7 @@ class RaceEngineerAnalyzer:
             "out body qt;"
         )
     
-    def _fetch_overpass_elements(self, lat0_deg, lon0_deg, *, need_roads=True, need_water=True):
+    def _fetch_overpass_elements(self, lat0_deg, lon0_deg, *, need_roads=True, need_water=True, use_cache=True):
         lats = self.df["lat"].to_numpy(dtype=float)
         lons = self.df["lon"].to_numpy(dtype=float)
         cum_km = self.df["cum_dist_km"].to_numpy(dtype=float)
@@ -896,6 +1001,8 @@ class RaceEngineerAnalyzer:
                     radius_m=OVERPASS_ROAD_AROUND_M,
                 ),
                 OVERPASS_ROAD_BATCH_KM,
+                max_clauses=OVERPASS_ROAD_MAX_BATCH_CLAUSES,
+                max_verts=OVERPASS_ROAD_MAX_BATCH_VERTS,
             )
             if need_roads
             else []
@@ -913,6 +1020,8 @@ class RaceEngineerAnalyzer:
                     radius_m=OVERPASS_WATER_AROUND_M,
                 ),
                 OVERPASS_WATER_BATCH_KM,
+                max_clauses=OVERPASS_WATER_MAX_BATCH_CLAUSES,
+                max_verts=OVERPASS_WATER_MAX_BATCH_VERTS,
             )
             if need_water
             else []
@@ -926,48 +1035,93 @@ class RaceEngineerAnalyzer:
         }
 
         deadline = time.monotonic() + OVERPASS_TOTAL_BUDGET_S
-        cooldowns = {}
+        hard_cooldowns = {}      # 429, 502, 503, 4xx, errori rete
+        timeout_cooldowns = {}   # 504, ReadTimeout, timeout_remark (bypassabili su bisection)
         last_pool_idx = {"i": 0}
+        main_de_toggle = {"i": 0}
         errors = []
         water_errors = []
+        diagnostics = []
+        stop_all_hard_cooldown = {"v": False}
 
         session = requests.Session()
         try:
-            def _query_once(query_builder, *, allow_empty, can_bisect, label):
+            def _pick_url_for_pool(urls):
+                if len(urls) == 1:
+                    return urls[0]
+                u = urls[main_de_toggle["i"] % len(urls)]
+                main_de_toggle["i"] += 1
+                return u
+
+            def _record_diag(label, url, stato, esito, elapsed_s=0.0, n_clauses=0, n_verts=0, q_bytes=0, detail=""):
+                diagnostics.append({
+                    "batch": label,
+                    "mirror": self._short_host(url) if url else "-",
+                    "stato": stato,
+                    "esito": esito,
+                    "durata_s": round(elapsed_s, 2),
+                    "clausole": n_clauses,
+                    "vertici": n_verts,
+                    "bytes": q_bytes,
+                    "dettaglio": detail[:180],
+                })
+
+            def _pool_ready_at(pool, ignore_timeout_cd):
+                t_h = hard_cooldowns.get(pool, 0.0)
+                if ignore_timeout_cd:
+                    return t_h
+                return max(t_h, timeout_cooldowns.get(pool, 0.0))
+
+            def _query_once(query_builder, *, allow_empty, can_bisect, label, clauses, is_bisected=False):
                 tried_pools = set()
-                n_pools = len({p for _, p in OVERPASS_MIRRORS})
+                n_pools = len(OVERPASS_POOLS)
                 local_errs = []
+                saw_size_or_timeout = False
+                n_clauses = len(clauses)
+                n_verts = sum(int(c.get("n_verts", 0)) for c in clauses)
 
                 while len(tried_pools) < n_pools:
                     rem = deadline - time.monotonic()
                     if rem < OVERPASS_MIN_REMAINING_S:
-                        local_errs.append(f"{label}: budget esaurito ({OVERPASS_TOTAL_BUDGET_S:.0f}s)")
+                        msg = f"{label}: budget esaurito ({OVERPASS_TOTAL_BUDGET_S:.0f}s)"
+                        local_errs.append(msg)
+                        _record_diag(label, "", "budget_esaurito", "failed", 0.0, n_clauses, n_verts, 0, msg)
                         return None, "budget", local_errs
 
                     now = time.monotonic()
-                    ordered = OVERPASS_MIRRORS[last_pool_idx["i"]:] + OVERPASS_MIRRORS[:last_pool_idx["i"]]
+                    ordered = OVERPASS_POOLS[last_pool_idx["i"]:] + OVERPASS_POOLS[:last_pool_idx["i"]]
                     candidates = [
-                        (u, p) for u, p in ordered
-                        if p not in tried_pools and cooldowns.get(p, 0.0) <= now
+                        (p, urls) for p, urls in ordered
+                        if p not in tried_pools and _pool_ready_at(p, is_bisected) <= now
                     ]
                     if not candidates:
-                        remaining = [(u, p) for u, p in ordered if p not in tried_pools]
+                        remaining = [(p, urls) for p, urls in ordered if p not in tried_pools]
                         if not remaining:
                             break
-                        candidates = sorted(remaining, key=lambda x: cooldowns.get(x[1], 0.0))
-                        wait_s = min(6.0, max(0.0, cooldowns.get(candidates[0][1], 0.0) - now))
+                        candidates = sorted(remaining, key=lambda x: _pool_ready_at(x[0], is_bisected))
+                        wait_s = max(0.0, _pool_ready_at(candidates[0][0], is_bisected) - now)
+                        if wait_s > OVERPASS_MAX_COOLDOWN_WAIT_S:
+                            msg = f"{label}: tutti i pool in cooldown (min {wait_s:.0f}s)"
+                            local_errs.append(msg)
+                            _record_diag(label, "", "cooldown_attivo", "failed", 0.0, n_clauses, n_verts, 0, msg)
+                            if all(hard_cooldowns.get(p, 0.0) - now > OVERPASS_MAX_COOLDOWN_WAIT_S for p, _ in OVERPASS_POOLS):
+                                stop_all_hard_cooldown["v"] = True
+                            break
                         if wait_s > 0 and (deadline - time.monotonic() - wait_s) >= OVERPASS_MIN_REMAINING_S:
                             time.sleep(wait_s)
 
-                    url, pool = candidates[0]
+                    pool, urls = candidates[0]
+                    url = _pick_url_for_pool(urls)
                     tried_pools.add(pool)
 
                     rem = deadline - time.monotonic()
                     attempt_cap = min(OVERPASS_CONNECT_TIMEOUT_S + OVERPASS_READ_TIMEOUT_S, rem)
                     connect_t = min(OVERPASS_CONNECT_TIMEOUT_S, max(2.0, attempt_cap * 0.20))
                     read_t = min(OVERPASS_READ_TIMEOUT_S, max(8.0, attempt_cap - connect_t))
-                    server_t = max(5, min(OVERPASS_SERVER_TIMEOUT_S, int(read_t) - 10))
+                    server_t = max(5, min(OVERPASS_SERVER_TIMEOUT_S, int(read_t) - 7))
                     query = query_builder(server_t)
+                    q_bytes = len(query.encode("utf-8"))
+                    t0 = time.monotonic()
 
                     try:
                         resp = session.post(
@@ -976,15 +1130,20 @@ class RaceEngineerAnalyzer:
                             headers=headers,
                             timeout=(connect_t, read_t),
                         )
+                        elapsed = time.monotonic() - t0
                     except requests.exceptions.ReadTimeout:
-                        cooldowns[pool] = time.monotonic() + 25.0
-                        local_errs.append(f"{url} ({label}, read={read_t:.0f}s): ReadTimeout")
-                        if can_bisect:
-                            return None, "size_timeout", local_errs
+                        elapsed = time.monotonic() - t0
+                        timeout_cooldowns[pool] = time.monotonic() + 20.0
+                        saw_size_or_timeout = True
+                        local_errs.append(f"{self._short_host(url)} ({label}, read={read_t:.0f}s): ReadTimeout")
+                        _record_diag(label, url, "ReadTimeout", "retry", elapsed, n_clauses, n_verts, q_bytes, f"read_t={read_t:.0f}s")
                         continue
                     except requests.RequestException as exc:
-                        cooldowns[pool] = time.monotonic() + 20.0
-                        local_errs.append(f"{url} ({label}): {exc}")
+                        elapsed = time.monotonic() - t0
+                        hard_cooldowns[pool] = time.monotonic() + 20.0
+                        ename = type(exc).__name__
+                        local_errs.append(f"{self._short_host(url)} ({label}): {ename}: {exc}")
+                        _record_diag(label, url, ename, "retry", elapsed, n_clauses, n_verts, q_bytes, str(exc))
                         continue
 
                     if resp.status_code == 429:
@@ -993,88 +1152,145 @@ class RaceEngineerAnalyzer:
                             ra_s = max(15.0, min(120.0, float(ra_raw)))
                         except (TypeError, ValueError):
                             ra_s = 45.0
-                        cooldowns[pool] = time.monotonic() + ra_s
-                        local_errs.append(f"{url} ({label}): HTTP 429 (cooldown {ra_s:.0f}s)")
+                        hard_cooldowns[pool] = time.monotonic() + ra_s
+                        local_errs.append(f"{self._short_host(url)} ({label}): HTTP 429 (cooldown {ra_s:.0f}s)")
+                        _record_diag(label, url, "HTTP 429", "retry", elapsed, n_clauses, n_verts, q_bytes, f"Retry-After={ra_s:.0f}s")
                         continue
 
                     if resp.status_code == 504:
-                        cooldowns[pool] = time.monotonic() + 25.0
-                        local_errs.append(f"{url} ({label}): HTTP 504")
-                        if can_bisect:
-                            return None, "size_timeout", local_errs
+                        timeout_cooldowns[pool] = time.monotonic() + 20.0
+                        saw_size_or_timeout = True
+                        local_errs.append(f"{self._short_host(url)} ({label}): HTTP 504")
+                        _record_diag(label, url, "HTTP 504", "retry", elapsed, n_clauses, n_verts, q_bytes, "gateway timeout")
                         continue
 
                     if resp.status_code in (502, 503):
-                        cooldowns[pool] = time.monotonic() + 20.0
-                        local_errs.append(f"{url} ({label}): HTTP {resp.status_code}")
+                        hard_cooldowns[pool] = time.monotonic() + 20.0
+                        local_errs.append(f"{self._short_host(url)} ({label}): HTTP {resp.status_code}")
+                        _record_diag(label, url, f"HTTP {resp.status_code}", "retry", elapsed, n_clauses, n_verts, q_bytes, "")
                         continue
 
                     if resp.status_code != 200:
-                        cooldowns[pool] = time.monotonic() + 15.0
-                        local_errs.append(f"{url} ({label}): HTTP {resp.status_code}")
+                        hard_cooldowns[pool] = time.monotonic() + 15.0
+                        snippet = (resp.text or "")[:120].replace("\n", " ")
+                        local_errs.append(f"{self._short_host(url)} ({label}): HTTP {resp.status_code} ({snippet})")
+                        _record_diag(label, url, f"HTTP {resp.status_code}", "retry", elapsed, n_clauses, n_verts, q_bytes, snippet)
                         continue
 
                     try:
                         candidate = resp.json()
                     except ValueError:
-                        local_errs.append(f"{url} ({label}): JSON non valido")
+                        snippet = (resp.text or "")[:120].replace("\n", " ")
+                        local_errs.append(f"{self._short_host(url)} ({label}): JSON non valido ({snippet})")
+                        _record_diag(label, url, "JSON_invalido", "retry", elapsed, n_clauses, n_verts, q_bytes, snippet)
                         continue
 
                     if not isinstance(candidate, dict):
-                        local_errs.append(f"{url} ({label}): JSON radice non dict")
+                        local_errs.append(f"{self._short_host(url)} ({label}): JSON radice non dict")
+                        _record_diag(label, url, "JSON_invalido", "retry", elapsed, n_clauses, n_verts, q_bytes, "radice non dict")
                         continue
 
                     remark = str(candidate.get("remark") or "").strip()
                     remark_l = remark.lower()
-                    if any(tok in remark_l for tok in ("timed out", "timeout", "out of memory")):
-                        local_errs.append(f"{url} ({label}): {remark}")
+                    if "out of memory" in remark_l:
+                        local_errs.append(f"{self._short_host(url)} ({label}): {remark}")
+                        _record_diag(label, url, "out_of_memory", "bisect" if can_bisect else "retry", elapsed, n_clauses, n_verts, q_bytes, remark)
                         if can_bisect:
                             return None, "size_timeout", local_errs
                         continue
+                    if "timed out" in remark_l or "timeout" in remark_l:
+                        timeout_cooldowns[pool] = time.monotonic() + 20.0
+                        saw_size_or_timeout = True
+                        local_errs.append(f"{self._short_host(url)} ({label}): {remark}")
+                        _record_diag(label, url, "timeout_remark", "retry", elapsed, n_clauses, n_verts, q_bytes, remark)
+                        continue
                     if "error" in remark_l or "too busy" in remark_l:
-                        cooldowns[pool] = time.monotonic() + 15.0
-                        local_errs.append(f"{url} ({label}): {remark}")
+                        hard_cooldowns[pool] = time.monotonic() + 15.0
+                        local_errs.append(f"{self._short_host(url)} ({label}): {remark}")
+                        _record_diag(label, url, "overpass_error", "retry", elapsed, n_clauses, n_verts, q_bytes, remark)
                         continue
 
                     elements = candidate.get("elements")
                     if not isinstance(elements, list):
-                        local_errs.append(f"{url} ({label}): campo elements assente")
+                        local_errs.append(f"{self._short_host(url)} ({label}): campo elements assente")
+                        _record_diag(label, url, "elements_assente", "retry", elapsed, n_clauses, n_verts, q_bytes, "")
                         continue
                     if not elements and not allow_empty:
-                        local_errs.append(f"{url} ({label}): nessun elemento restituito")
+                        local_errs.append(f"{self._short_host(url)} ({label}): nessun elemento restituito")
+                        _record_diag(label, url, "vuoto", "retry", elapsed, n_clauses, n_verts, q_bytes, "0 elementi")
                         continue
 
-                    try:
-                        ok_idx = OVERPASS_MIRRORS.index((url, pool))
-                        last_pool_idx["i"] = (ok_idx + 1) % len(OVERPASS_MIRRORS)
-                    except ValueError:
-                        last_pool_idx["i"] = (last_pool_idx["i"] + 1) % len(OVERPASS_MIRRORS)
+                    timeout_cooldowns.pop(pool, None)
+                    for idx, (p_name, _) in enumerate(OVERPASS_POOLS):
+                        if p_name == pool:
+                            last_pool_idx["i"] = (idx + 1) % n_pools
+                            break
+
+                    _record_diag(label, url, "HTTP 200", "ok", elapsed, n_clauses, n_verts, q_bytes, f"{len(elements)} elem")
                     if OVERPASS_INTER_BATCH_SLEEP_S > 0:
                         time.sleep(OVERPASS_INTER_BATCH_SLEEP_S)
                     return elements, "ok", []
 
+                if saw_size_or_timeout and can_bisect:
+                    return None, "size_timeout", local_errs
                 return None, "failed", local_errs
 
-            def _fetch_batch_recursive(clauses, query_fn, *, allow_empty, label, depth, max_depth, out_list, err_list):
+            def _fetch_batch_recursive(clauses, query_fn, *, kind, allow_empty, label, depth, max_depth, out_list, err_list):
+                eff_allow_empty = allow_empty or (kind == "road" and depth > 0)
+                c_key = self._chunk_cache_key(kind, clauses) if use_cache else None
+                if c_key:
+                    cached_chunk = self._load_chunk_cache(c_key)
+                    if isinstance(cached_chunk, list) and (cached_chunk or eff_allow_empty):
+                        out_list.extend(cached_chunk)
+                        _record_diag(
+                            label, "cache", "CACHE", "cache_hit", 0.0,
+                            len(clauses), sum(int(c.get("n_verts", 0)) for c in clauses), 0,
+                            f"{len(cached_chunk)} elem",
+                        )
+                        return True
+
                 can_bisect = (len(clauses) >= 2) and (depth < max_depth)
+
+                # Se almeno un sotto-batch figlio è già in cache, evita di riprovare il padre intero
+                if use_cache and can_bisect:
+                    mid = len(clauses) // 2
+                    left_key = self._chunk_cache_key(kind, clauses[:mid])
+                    right_key = self._chunk_cache_key(kind, clauses[mid:])
+                    if self._chunk_cache_fresh(left_key) or self._chunk_cache_fresh(right_key):
+                        ok_l = _fetch_batch_recursive(
+                            clauses[:mid], query_fn, kind=kind, allow_empty=allow_empty,
+                            label=f"{label}a", depth=depth + 1, max_depth=max_depth,
+                            out_list=out_list, err_list=err_list,
+                        )
+                        ok_r = _fetch_batch_recursive(
+                            clauses[mid:], query_fn, kind=kind, allow_empty=allow_empty,
+                            label=f"{label}b", depth=depth + 1, max_depth=max_depth,
+                            out_list=out_list, err_list=err_list,
+                        )
+                        return ok_l and ok_r
+
                 elems, status, local_errs = _query_once(
                     lambda srv_t: query_fn(clauses, srv_t),
-                    allow_empty=allow_empty,
+                    allow_empty=eff_allow_empty,
                     can_bisect=can_bisect,
                     label=label,
+                    clauses=clauses,
+                    is_bisected=(depth > 0),
                 )
                 if status == "ok":
+                    if c_key:
+                        self._save_chunk_cache(c_key, elems)
                     out_list.extend(elems)
                     return True
                 if status == "size_timeout" and can_bisect and (deadline - time.monotonic()) >= OVERPASS_MIN_REMAINING_S:
                     mid = len(clauses) // 2
                     ok_l = _fetch_batch_recursive(
-                        clauses[:mid], query_fn, allow_empty=allow_empty,
+                        clauses[:mid], query_fn, kind=kind, allow_empty=allow_empty,
                         label=f"{label}a", depth=depth + 1, max_depth=max_depth,
                         out_list=out_list, err_list=err_list,
                     )
                     ok_r = _fetch_batch_recursive(
-                        clauses[mid:], query_fn, allow_empty=allow_empty,
+                        clauses[mid:], query_fn, kind=kind, allow_empty=allow_empty,
                         label=f"{label}b", depth=depth + 1, max_depth=max_depth,
                         out_list=out_list, err_list=err_list,
                     )
@@ -1085,37 +1301,44 @@ class RaceEngineerAnalyzer:
             road_elements = []
             road_ok_batches = 0
             for b_idx, batch in enumerate(road_batches, start=1):
-                ok_b = _fetch_batch_recursive(
-                    batch,
-                    self._build_road_query,
-                    allow_empty=False,
-                    label=f"road#{b_idx}",
-                    depth=0,
-                    max_depth=OVERPASS_ROAD_MAX_BISECT_DEPTH,
-                    out_list=road_elements,
-                    err_list=errors,
-                )
-                if ok_b:
+                if stop_all_hard_cooldown["v"]:
+                    break
+                if _fetch_batch_recursive(
+                    batch, self._build_road_query, kind="road", allow_empty=False,
+                    label=f"road#{b_idx}", depth=0, max_depth=OVERPASS_ROAD_MAX_BISECT_DEPTH,
+                    out_list=road_elements, err_list=errors,
+                ):
                     road_ok_batches += 1
+
+            # Se le strade sono fallite 0/N, non sprecare tempo/quota sulle fontane
+            if road_batches and road_ok_batches == 0 and not road_elements:
+                return {
+                    "road_elements": [],
+                    "water_elements": [],
+                    "road_ok_batches": 0,
+                    "road_total_batches": len(road_batches),
+                    "water_ok": False,
+                    "road_errors": errors,
+                    "water_errors": [],
+                    "diagnostics": diagnostics,
+                }
 
             water_elements = []
             water_ok = True
-            if water_batches:
+            if water_batches and not stop_all_hard_cooldown["v"]:
                 water_ok_batches = 0
                 for b_idx, batch in enumerate(water_batches, start=1):
-                    ok_w = _fetch_batch_recursive(
-                        batch,
-                        self._build_water_query,
-                        allow_empty=True,
-                        label=f"water#{b_idx}",
-                        depth=0,
-                        max_depth=1,
-                        out_list=water_elements,
-                        err_list=water_errors,
-                    )
-                    if ok_w:
+                    if stop_all_hard_cooldown["v"]:
+                        break
+                    if _fetch_batch_recursive(
+                        batch, self._build_water_query, kind="water", allow_empty=True,
+                        label=f"water#{b_idx}", depth=0, max_depth=1,
+                        out_list=water_elements, err_list=water_errors,
+                    ):
                         water_ok_batches += 1
                 water_ok = (water_ok_batches == len(water_batches))
+            elif water_batches and stop_all_hard_cooldown["v"]:
+                water_ok = False
 
             return {
                 "road_elements": road_elements,
@@ -1125,6 +1348,7 @@ class RaceEngineerAnalyzer:
                 "water_ok": water_ok,
                 "road_errors": errors,
                 "water_errors": water_errors,
+                "diagnostics": diagnostics,
             }
         finally:
             session.close()
@@ -1142,6 +1366,7 @@ class RaceEngineerAnalyzer:
         self.overpass_from_cache = False
         self.overpass_error = None
         self.water_error = None
+        self.overpass_diagnostics = []
         self.all_water_nodes = []
         self.smart_water_stops = []
 
@@ -1170,35 +1395,46 @@ class RaceEngineerAnalyzer:
             self.overpass_from_cache = True
             # Se in cache mancavano solo le fontanelle, ritenta solo quelle
             if not water_ok and total_km_track >= water_threshold_km:
-                res_w = self._fetch_overpass_elements(lat0_deg, lon0_deg, need_roads=False, need_water=True)
+                res_w = self._fetch_overpass_elements(lat0_deg, lon0_deg, need_roads=False, need_water=True, use_cache=use_cache)
+                self.overpass_diagnostics = res_w.get("diagnostics", [])
                 water_elements = res_w["water_elements"]
                 water_ok = res_w["water_ok"]
                 if res_w["water_errors"]:
-                    self.water_error = " | ".join(res_w["water_errors"][-3:])
+                    tail_w = " | ".join(res_w["water_errors"][-3:])
+                    summary_w = self._summarize_overpass_errors(self.overpass_diagnostics)
+                    self.water_error = f"{summary_w} | {tail_w}" if summary_w else tail_w
                 if use_cache and water_ok:
                     self._save_overpass_cache(cache_key, road_elements, water_elements, True)
         else:
-            res = self._fetch_overpass_elements(lat0_deg, lon0_deg, need_roads=True, need_water=True)
+            res = self._fetch_overpass_elements(lat0_deg, lon0_deg, need_roads=True, need_water=True, use_cache=use_cache)
+            self.overpass_diagnostics = res.get("diagnostics", [])
             road_elements = res["road_elements"]
             water_elements = res["water_elements"]
             water_ok = res["water_ok"]
             if res["water_errors"]:
                 self.water_error = " | ".join(res["water_errors"][-3:])
 
-            if res["road_ok_batches"] == 0 and res["road_total_batches"] > 0 and not road_elements:
-                self.overpass_error = (
+            if (res["road_ok_batches"] == 0 and res["road_total_batches"] > 0 and not road_elements) or (
+                res["road_total_batches"] > 0 and not road_elements
+            ):
+                base_msg = (
                     " | ".join(res["road_errors"][-6:])
                     if res["road_errors"]
                     else "Nessuna risposta valida da Overpass."
                 )
+                summary = self._summarize_overpass_errors(self.overpass_diagnostics)
+                self.overpass_error = f"{summary} | {base_msg}" if summary else base_msg
                 return
 
             self.overpass_ok = True
             if res["road_ok_batches"] < res["road_total_batches"]:
                 self.overpass_partial = True
                 tail = " | ".join(res["road_errors"][-4:])
+                summary = self._summarize_overpass_errors(self.overpass_diagnostics)
+                summary_part = f"{summary} | " if summary else ""
                 self.overpass_error = (
-                    f"Copertura parziale ({res['road_ok_batches']}/{res['road_total_batches']} batch): {tail}"
+                    f"Copertura parziale ({res['road_ok_batches']}/{res['road_total_batches']} batch): "
+                    f"{summary_part}{tail}"
                 )
             elif use_cache:
                 dedup_roads = []
