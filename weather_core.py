@@ -17,6 +17,7 @@ from physics_engine import (
     WinterPhysicsEngine,
     prepare_icon2i_dataframe,
     map_winter_to_core_alarm,
+    VALID_ALERT_CODES,
 )
 
 # --- COSTANTI DI DOMINIO ---
@@ -119,6 +120,11 @@ MAP_LEGEND_LABELS = {
     "COLD_DAMP": "Freddo / umido",
     "SAFE": "Fondo regolare",
 }
+_missing_styles = VALID_ALERT_CODES - WINTER_MAP_STYLES.keys()
+_missing_legend = VALID_ALERT_CODES - MAP_LEGEND_LABELS.keys()
+assert not _missing_styles and not _missing_legend, (
+    f"Codici non mappati: styles={_missing_styles}, legend={_missing_legend}"
+)
 
 GRAVEL_CAT_STYLES = {
     -1: ("#607d8b", "Asfalto / strada", "A", "Fondo pavimentato / stradale."),
@@ -1419,8 +1425,19 @@ class WeatherCorePro:
                 vis_val = int(w_winter["visibility_m"])
                 wcode_val = int(w_winter["weather_code"])
                 gravel_only_val = bool(w_winter["gravel_only_ice"]) if "gravel_only_ice" in w_winter else False
-                winter_code = str(w_winter["alert_code"])
-                map_color, map_condition = WINTER_MAP_STYLES.get(winter_code, ("#2ecc71", "🟢 FONDO REGOLARE"))
+                winter_code = str(w_winter["alert_code"]).strip().upper()
+                if winter_code in WINTER_MAP_STYLES:
+                    map_color, map_condition = WINTER_MAP_STYLES[winter_code]
+                else:
+                    sev_fallback = {
+                        5: ("#e74c3c", f"🔴 ALLERTA ({winter_code})"),
+                        4: ("#e67e22", f"🟠 PERICOLO FONDO ({winter_code})"),
+                        3: ("#f1c40f", f"🟡 ATTENZIONE ({winter_code})"),
+                        2: ("#5bc0de", f"💧 FREDDO / UMIDO ({winter_code})"),
+                    }
+                    map_color, map_condition = sev_fallback.get(
+                        int(therm_severity), ("#ff00ff", f"⚠️ CODICE NON MAPPATO ({winter_code})")
+                    )
 
             else:
                 apparent_ciclista = self._calculate_apparent_temp(temp_reale_aria, hum, wind, current_speed)
