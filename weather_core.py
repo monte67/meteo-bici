@@ -70,6 +70,7 @@ CO_CONDITION_LABELS = {
     "SEVERE_WINDCHILL": "freddo intenso",
     "DENSE_FOG": "nebbia fitta",
     "FROST": "brina",
+    "AIR_FREEZE_RISK": "rischio ghiaccio aria",
     "THAW_MUD": "disgelo su sterrato",
 }
 
@@ -79,6 +80,7 @@ WINTER_MAP_STYLES = {
     "FREEZING_FOG": ("#e67e22", "🟠 GALAVERNA (Nebbia Gelata)"),
     "EVAP_FREEZE": ("#e67e22", "🟠 RIGELO EVAPORATIVO"),
     "FROST": ("#e67e22", "🟠 BRINA DA IRRAGGIAMENTO"),
+    "AIR_FREEZE_RISK": ("#e67e22", "🟠 RISCHIO GHIACCIO"),
     "DENSE_FOG": ("#7f8c8d", "🟡 NEBBIA FITTA (< 800m)"),
     "THAW_MUD": ("#f1c40f", "🟡 DISGELO GRAVEL (Fango)"),
     "EXTREME_COLD": ("#1f618d", "🔵 FREDDO ESTREMO (<= -10°C)"),
@@ -101,6 +103,7 @@ MAP_LEGEND_LABELS = {
     "FREEZING_FOG": "Galaverna (nebbia gelata)",
     "EVAP_FREEZE": "Rigelo evaporativo",
     "FROST": "Brina da irraggiamento",
+    "AIR_FREEZE_RISK": "Rischio aria ghiacciata",
     "DENSE_FOG": "Nebbia fitta (< 800m)",
     "THAW_MUD": "Disgelo gravel (fango)",
     "EXTREME_COLD": "Freddo estremo (≤ -10°C)",
