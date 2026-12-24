@@ -31,6 +31,20 @@ class ModelConfig:
     wet_cold_temp_max_c: float = 5.0
     wet_cold_penalty_c: float = -1.5
 
+VALID_ALERT_CODES = frozenset({
+    "FREEZING_RAIN",
+    "BLACK_ICE",
+    "FREEZING_FOG",
+    "EVAP_FREEZE",
+    "FROST",
+    "AIR_FREEZE_RISK",
+    "DENSE_FOG",
+    "THAW_MUD",
+    "EXTREME_COLD",
+    "SEVERE_WINDCHILL",
+    "COLD_DAMP",
+    "SAFE",
+})
 
 class WinterPhysicsEngine:
     """
@@ -338,6 +352,7 @@ class WinterPhysicsEngine:
         ]
 
         assert len(conditions) == len(levels) == len(codes), "Disallineamento liste allarmi!"
+        assert (set(codes) | {"SAFE"}) == VALID_ALERT_CODES, "Disallineamento con VALID_ALERT_CODES!"
 
         out["alert_level"] = np.select(conditions, levels, default=0).astype(np.int8)
         out["alert_code"] = pd.Series(np.select(conditions, codes, default="SAFE"), index=out.index, dtype="string")
