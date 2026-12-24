@@ -313,7 +313,7 @@ class WinterPhysicsEngine:
         cond_air_freeze = (
             (t_air <= 0.0)
             & (dew_spread <= 1.2)
-            & (soil_sat | (w_road >= self.cfg.w_road_crit_idx) | is_gravel | np.isin(wcode, [45, 48]))
+            & (soil_sat | (w_road >= self.cfg.w_road_crit_idx) | is_gravel)
         )
         cond_extreme_cold = t_wc <= -10.0
         cond_severe_wc = t_wc <= -5.0
