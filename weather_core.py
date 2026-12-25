@@ -27,6 +27,17 @@ from physics_engine import (
     VALID_ALERT_CODES,
 )
 
+class EmptyWeatherResultError(ValueError):
+    """Sollevata quando Open-Meteo risponde senza temperature utilizzabili."""
+
+    def __init__(self, missing_kms=None, message=""):
+        super().__init__(
+            message
+            or "Dati di temperatura non disponibili per il percorso e la data selezionati "
+               "(possibile copertura assente o coordinate fuori griglia)."
+        )
+        self.missing_kms = list(missing_kms or [])
+
 # --- COSTANTI DI DOMINIO ---
 ZONE_PRESSURES = {
     "A": 2.30,
@@ -2529,10 +2540,7 @@ class WeatherCorePro:
             temps.append(w_data["temp"])
             
         if not self.weather_checkpoints:
-            raise ValueError(
-                "Dati di temperatura non disponibili per il percorso e la data selezionati "
-                "(possibile copertura assente o coordinate fuori griglia)."
-            )
+            raise EmptyWeatherResultError(self.missing_temp_checkpoints)
 
         if temps:
             self.avg_ride_temp = sum(temps) / len(temps)
