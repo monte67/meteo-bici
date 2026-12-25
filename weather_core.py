@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 import math
 import re
 import html
+import os
 import time
 import gzip
 import zlib
@@ -77,15 +78,70 @@ OVERPASS_CACHE_VERSION = "v3_around_chunked"
 OVERPASS_CACHE_TTL_DAYS = 30
 OVERPASS_CACHE_DIR = Path(tempfile.gettempdir()) / "weather_core_overpass_cache"
 
-# Rotazione equa a 3 pool distinti; main_de alterna overpass-api.de e lz4 internamente
-OVERPASS_POOLS = [
-    ("main_de", [
-        "https://overpass-api.de/api/interpreter",
-        "https://lz4.overpass-api.de/api/interpreter",
-    ]),
-    ("private_coffee", ["https://overpass.private.coffee/api/interpreter"]),
-    ("kumi", ["https://overpass.kumi.systems/api/interpreter"]),
-]
+OVERPASS_CH_URL = "https://api.overpass.ch/v1/interpreter"
+OVERPASS_CH_MIN_INTERVAL_S = 2.1   # 60 / 2.1 ≈ 28.57 req/min (< limite 30/min)
+OVERPASS_USER_AGENT = "MeteoProTourAnalyzer/1.0"
+
+
+def _get_overpass_ch_api_key():
+    key = (os.environ.get("OVERPASS_CH_API_KEY") or "").strip()
+    if key:
+        return key
+    try:
+        import streamlit as st
+        val = st.secrets.get("OVERPASS_CH_API_KEY", "")
+        if val:
+            return str(val).strip()
+    except Exception:
+        pass
+    try:
+        from google.colab import userdata
+        val = userdata.get("OVERPASS_CH_API_KEY")
+        if val:
+            return str(val).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _build_overpass_pools(ch_key=""):
+    pools = [
+        ("main_de", [
+            "https://overpass-api.de/api/interpreter",
+            "https://lz4.overpass-api.de/api/interpreter",
+        ]),
+    ]
+    if ch_key:
+        pools.append(("overpass_ch", [OVERPASS_CH_URL]))
+    pools.extend([
+        ("private_coffee", ["https://overpass.private.coffee/api/interpreter"]),
+        ("kumi", ["https://overpass.kumi.systems/api/interpreter"]),
+    ])
+    return pools
+
+
+def _build_overpass_headers(url, ch_key=""):
+    headers = {"User-Agent": OVERPASS_USER_AGENT}
+    if ch_key and url == OVERPASS_CH_URL:
+        headers["X-API-Key"] = ch_key
+    return headers
+
+
+def _pace_overpass_ch(url, last_host_call_ts, deadline, min_rem_s):
+    if url != OVERPASS_CH_URL:
+        return True
+    prev_ts = last_host_call_ts.get(OVERPASS_CH_URL)
+    if prev_ts is not None:
+        pad_s = OVERPASS_CH_MIN_INTERVAL_S - (time.monotonic() - prev_ts)
+        if pad_s > 0:
+            if (deadline - time.monotonic() - pad_s) < min_rem_s:
+                return False
+            time.sleep(pad_s)
+    last_host_call_ts[OVERPASS_CH_URL] = time.monotonic()
+    return True
+
+
+OVERPASS_POOLS = _build_overpass_pools()
 
 CURRENT_MODEL = "ICON-2I Primary (2.2km) + Fallback D2/Globale"
 MIN_ABSOLUTE_PRESSURE_BAR = 1.80
@@ -979,8 +1035,8 @@ class RaceEngineerAnalyzer:
             hints.append("timeout gateway intermedio (nessuna bisection)")
         if any("out_of_memory" in k for k in counts):
             hints.append("memoria Overpass superata sul tratto")
-        if any(k in ("HTTP 403", "HTTP 400") for k in counts):
-            hints.append("richiesta rifiutata (controlla User-Agent, IP condiviso o sintassi query)")
+        if any(k in ("HTTP 401", "HTTP 403", "HTTP 400") for k in counts):
+            hints.append("richiesta rifiutata (controlla chiave API, User-Agent, IP condiviso o sintassi query)")
         if any(x in k for k in counts for x in ("Connect", "SSL", "ConnectionError")):
             hints.append("problemi di rete/connessione verso il server")
         if "budget_esaurito" in counts:
@@ -1054,8 +1110,15 @@ class RaceEngineerAnalyzer:
             "Content-Type": "application/x-www-form-urlencoded",
         }
 
+        ch_key = _get_overpass_ch_api_key()
+        active_pools = _build_overpass_pools(ch_key)
+        last_host_call_ts = getattr(self, "_overpass_host_ts", None)
+        if last_host_call_ts is None:
+            last_host_call_ts = {}
+            self._overpass_host_ts = last_host_call_ts
+
         deadline = time.monotonic() + OVERPASS_TOTAL_BUDGET_S
-        all_urls = [(p, u, urls) for p, urls in OVERPASS_POOLS for u in urls]
+        all_urls = [(p, u, urls) for p, urls in active_pools for u in urls]
         hard_cooldowns = {}      # per URL (intero pool solo su 429): 429, 502, 503, 504 (<12s), 4xx, rete
         timeout_cooldowns = {}   # per URL: 504 lungo (>=12s), ReadTimeout, timeout_remark (bypassabili su bisection)
         fail_streak = {}         # per URL: errori consecutivi (escluso 429) per backoff 20s -> 40s -> 80s -> 90s
@@ -1151,7 +1214,7 @@ class RaceEngineerAnalyzer:
                         return None, "budget", local_errs
 
                     now = time.monotonic()
-                    ordered = OVERPASS_POOLS[last_pool_idx["i"]:] + OVERPASS_POOLS[:last_pool_idx["i"]]
+                    ordered = active_pools[last_pool_idx["i"]:] + active_pools[:last_pool_idx["i"]]
 
                     chosen = None
                     # 1) Pool non ancora provati, con almeno un mirror pronto
@@ -1227,6 +1290,12 @@ class RaceEngineerAnalyzer:
                     tried_urls.add(url)
                     tried_pools.add(pool)
 
+                    if not _pace_overpass_ch(url, last_host_call_ts, deadline, OVERPASS_MIN_REMAINING_S):
+                        msg = f"{label}: budget esaurito durante pacing overpass.ch"
+                        local_errs.append(msg)
+                        _record_diag(label, url, "budget_esaurito", "failed", 0.0, n_clauses, n_verts, 0, msg)
+                        return None, "budget", local_errs
+
                     rem = deadline - time.monotonic()
                     attempt_cap = min(OVERPASS_CONNECT_TIMEOUT_S + OVERPASS_READ_TIMEOUT_S, rem)
                     connect_t = min(OVERPASS_CONNECT_TIMEOUT_S, max(2.0, attempt_cap * 0.20))
@@ -1234,13 +1303,14 @@ class RaceEngineerAnalyzer:
                     server_t = max(5, min(OVERPASS_SERVER_TIMEOUT_S, int(read_t) - 7))
                     query = query_builder(server_t)
                     q_bytes = len(query.encode("utf-8"))
+                    req_headers = {**headers, **_build_overpass_headers(url, ch_key)}
                     t0 = time.monotonic()
 
                     try:
                         resp = session.post(
                             url,
                             data={"data": query},
-                            headers=headers,
+                            headers=req_headers,
                             timeout=(connect_t, read_t),
                         )
                         elapsed = time.monotonic() - t0
@@ -1310,6 +1380,17 @@ class RaceEngineerAnalyzer:
                         _record_diag(label, url, f"HTTP {resp.status_code}", "retry", elapsed, n_clauses, n_verts, q_bytes, "")
                         continue
 
+                    if url == OVERPASS_CH_URL and resp.status_code in (401, 403):
+                        hard_cooldowns[url] = time.monotonic() + 3600.0
+                        local_errs.append(
+                            f"{self._short_host(url)} ({label}): HTTP {resp.status_code} (chiave API rifiutata, cooldown 1h)"
+                        )
+                        _record_diag(
+                            label, url, f"HTTP {resp.status_code}", "retry",
+                            elapsed, n_clauses, n_verts, q_bytes, "chiave API rifiutata"
+                        )
+                        continue
+
                     if resp.status_code != 200:
                         hard_cooldowns[url] = time.monotonic() + _bump_cooldown(url, base_s=15.0)
                         snippet = (resp.text or "")[:120].replace("\n", " ")
@@ -1365,13 +1446,13 @@ class RaceEngineerAnalyzer:
                     hard_cooldowns.pop(url, None)
                     timeout_cooldowns.pop(url, None)
                     last_ok_url[pool] = url
-                    for idx, (p_name, _) in enumerate(OVERPASS_POOLS):
+                    for idx, (p_name, _) in enumerate(active_pools):
                         if p_name == pool:
                             last_pool_idx["i"] = idx
                             break
 
                     _record_diag(label, url, "HTTP 200", "ok", elapsed, n_clauses, n_verts, q_bytes, f"{len(elements)} elem")
-                    if OVERPASS_INTER_BATCH_SLEEP_S > 0:
+                    if url != OVERPASS_CH_URL and OVERPASS_INTER_BATCH_SLEEP_S > 0:
                         time.sleep(OVERPASS_INTER_BATCH_SLEEP_S)
                     return elements, "ok", []
 
