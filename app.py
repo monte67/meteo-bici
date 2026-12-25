@@ -16,6 +16,7 @@ import physics_engine
 import weather_core
 
 from weather_core import (
+    EmptyWeatherResultError,
     RaceEngineerAnalyzer,
     RaceEngineerCalculator,
     WeatherVisualizerPro,
@@ -625,6 +626,19 @@ if st.session_state.get("ready"):
                 _rec=rec,
             )
             st.session_state["applied_params"] = dict(params_to_run)
+        except EmptyWeatherResultError as exc:
+            missing_kms = getattr(exc, "missing_kms", None) or []
+            km_txt = (
+                f" (checkpoint senza dati ai km: {', '.join(f'{k:.1f}' for k in missing_kms)})"
+                if missing_kms
+                else ""
+            )
+            st.error(
+                "**Open-Meteo non ha restituito temperature valide per questa uscita**"
+                f"{km_txt}. Controlla data/ora o riprova tra qualche minuto."
+            )
+            _render_overpass_diagnostics(analyzer)
+            st.stop()
         except Exception as exc:
             title, hint = _format_open_meteo_error(exc)
             st.error(f"**{title}**\n\n{hint}")
@@ -653,20 +667,6 @@ if st.session_state.get("ready"):
     osm_error = getattr(plugin.parent, "overpass_error", None)
     water_error = getattr(plugin.parent, "water_error", None)
     missing_temp_kms = getattr(plugin, "missing_temp_checkpoints", None) or []
-
-    # Blocco se Open-Meteo ha risposto 200 ma senza temperature utilizzabili
-    if not getattr(plugin, "weather_checkpoints", None):
-        km_txt = (
-            f" (checkpoint senza dati ai km: {', '.join(f'{k:.1f}' for k in missing_temp_kms)})"
-            if missing_temp_kms
-            else ""
-        )
-        st.error(
-            "**Open-Meteo non ha restituito temperature valide per questa uscita**"
-            f"{km_txt}. Controlla data/ora o riprova tra qualche minuto."
-        )
-        _render_overpass_diagnostics(plugin.parent)
-        st.stop()
 
     if not osm_ok:
         wait_s, _ = _overpass_cooldown_info()
