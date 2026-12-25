@@ -1686,7 +1686,7 @@ class RaceEngineerAnalyzer:
         if cached and isinstance(cached.get("roads"), list) and cached["roads"]:
             road_elements = cached["roads"]
             water_elements = cached.get("water", []) if isinstance(cached.get("water"), list) else []
-            water_ok = bool(cached.get("water_ok", False))
+            water_ok = bool(cached.get("water_ok", False)) and isinstance(cached.get("water"), list)
             self.overpass_ok = True
             self.overpass_from_cache = True
             # Se in cache mancavano solo le fontanelle, ritenta solo quelle
