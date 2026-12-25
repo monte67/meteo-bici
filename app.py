@@ -158,29 +158,37 @@ def run_terrain_analysis(gpx_hash: str, _gpx_bytes: bytes, cache_ver: str):
         water_needed = float(analyzer.terrain_summary["total_km"]) >= max(
             0.0, weather_core.WATER_SEARCH_INTERVAL_KM - 0.5
         )
+        ran_analyze = False
         if (
             cached_hit
             and isinstance(cached_hit.get("roads"), list)
             and cached_hit["roads"]
-            and (bool(cached_hit.get("water_ok")) or not water_needed)
+            and (
+                (bool(cached_hit.get("water_ok")) and isinstance(cached_hit.get("water"), list))
+                or not water_needed
+            )
         ):
+            ran_analyze = True
             analyzer.analyze_data(use_cache=True)
-            if analyzer.overpass_ok and not analyzer.overpass_partial and not analyzer.water_error:
+            if analyzer.overpass_ok:
                 calc = RaceEngineerCalculator(analyzer.terrain_summary)
                 calc.calculate()
-                return analyzer, calc.recommendation
+                if not analyzer.overpass_partial and not analyzer.water_error:
+                    return analyzer, calc.recommendation
+                raise OverpassIncompleteResult(analyzer, calc.recommendation)
 
         msg = (
             f"OpenStreetMap Overpass in pausa temporanea (~{int(round(rem_s))} s residui)"
             + (f" — ultimo errore: {cd_reason}" if cd_reason else ".")
         )
+        if not (ran_analyze and analyzer.overpass_error):
+            analyzer.overpass_error = msg
         analyzer.overpass_ok = False
-        analyzer.overpass_error = msg
         raise OverpassUnavailableError(
-            msg,
+            analyzer.overpass_error,
             analyzer=analyzer,
             reason=cd_reason,
-            skipped_analyze=True,
+            skipped_analyze=not ran_analyze,
         )
 
     analyzer.analyze_data()
@@ -207,6 +215,15 @@ def run_terrain_analysis(gpx_hash: str, _gpx_bytes: bytes, cache_ver: str):
 
 def _terrain_cache_signature(analyzer) -> str:
     stats = getattr(analyzer, "terrain_summary", {}) or {}
+    partial_ok_count = (
+        sum(
+            1
+            for d in (getattr(analyzer, "overpass_diagnostics", None) or ())
+            if d.get("esito") in ("ok", "cache_hit")
+        )
+        if getattr(analyzer, "overpass_partial", False)
+        else ""
+    )
     return "|".join([
         str(bool(getattr(analyzer, "overpass_ok", False))),
         str(bool(getattr(analyzer, "overpass_partial", False))),
@@ -215,8 +232,9 @@ def _terrain_cache_signature(analyzer) -> str:
         str(getattr(analyzer, "elevation_source", "gpx")),
         str(len(getattr(analyzer, "smart_water_stops", None) or ())),
         str(len(getattr(analyzer, "all_water_nodes", None) or ())),
-        f"{stats.get('pct_gravel', 0.0):.1f}",
+        f"{stats.get('pct_gravel', 0.0):.2f}",
         f"{stats.get('elev_gain_m', 0)}",
+        str(partial_ok_count),
     ])
 
 
@@ -662,10 +680,10 @@ if st.session_state.get("ready"):
             _render_overpass_diagnostics(analyzer)
             st.stop()
 
-    osm_ok = bool(getattr(plugin.parent, "overpass_ok", False))
-    osm_partial = bool(getattr(plugin.parent, "overpass_partial", False))
-    osm_error = getattr(plugin.parent, "overpass_error", None)
-    water_error = getattr(plugin.parent, "water_error", None)
+    osm_ok = bool(getattr(analyzer, "overpass_ok", False))
+    osm_partial = bool(getattr(analyzer, "overpass_partial", False))
+    osm_error = getattr(analyzer, "overpass_error", None)
+    water_error = getattr(analyzer, "water_error", None)
     missing_temp_kms = getattr(plugin, "missing_temp_checkpoints", None) or []
 
     if not osm_ok:
@@ -864,4 +882,4 @@ if st.session_state.get("ready"):
         st.dataframe(pd.DataFrame(rows_table), use_container_width=True, hide_index=True)
         
     # 6. DIAGNOSTICA TECNICA OVERPASS (sempre fuori dall'expander sopra)
-    _render_overpass_diagnostics(plugin.parent)
+    _render_overpass_diagnostics(analyzer)
