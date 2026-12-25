@@ -47,10 +47,10 @@ OVERPASS_ROAD_SIMPLIFY_TOL_M = 25.0
 OVERPASS_ROAD_AROUND_M = 65          # 25m tol + 30m matcher + ~0.7m rounding + ~9.3m margine
 OVERPASS_ROAD_CLAUSE_MAX_KM = 3.0    # clausole corte = prefiltro bbox interno piccolo
 OVERPASS_ROAD_CLAUSE_MAX_VERTS = 35
-OVERPASS_ROAD_BATCH_KM = 6.5         # ~2 clausole da 3 km (vicino alla taglia che reggeva)
-OVERPASS_ROAD_MAX_BATCH_CLAUSES = 2
-OVERPASS_ROAD_MAX_BATCH_VERTS = 70
-OVERPASS_ROAD_MAX_BISECT_DEPTH = 1   # 6.5 km -> 3 km se tutti i pool vanno in timeout
+OVERPASS_ROAD_BATCH_KM = 13.0        # ~4 clausole da 3 km (+1 km di margine su searchsorted)
+OVERPASS_ROAD_MAX_BATCH_CLAUSES = 4
+OVERPASS_ROAD_MAX_BATCH_VERTS = 140
+OVERPASS_ROAD_MAX_BISECT_DEPTH = 2   # 4 -> 2+2 -> 1+1 se serve scendere a 3 km
 
 OVERPASS_WATER_SIMPLIFY_TOL_M = 40.0
 OVERPASS_WATER_AROUND_M = 550        # 40m tol + 500m raggio + 10m margine
@@ -65,8 +65,11 @@ OVERPASS_CONNECT_TIMEOUT_S = 6.0
 OVERPASS_READ_TIMEOUT_S = 25.0       # +7s sopra server_t per coda/transfer
 OVERPASS_TOTAL_BUDGET_S = 120.0
 OVERPASS_MIN_REMAINING_S = 8.0
-OVERPASS_INTER_BATCH_SLEEP_S = 0.35
+OVERPASS_INTER_BATCH_SLEEP_S = 1.2
 OVERPASS_MAX_COOLDOWN_WAIT_S = 22.0
+OVERPASS_COOLDOWN_BASE_S = 20.0
+OVERPASS_COOLDOWN_CAP_S = 90.0
+OVERPASS_UNPROVEN_WAIT_CAP_S = 2.0
 OVERPASS_504_FAST_S = 5.0
 OVERPASS_504_TIMEOUT_S = 12.0
 
@@ -969,7 +972,7 @@ class RaceEngineerAnalyzer:
         if any("429" in k for k in counts):
             hints.append("rate-limit server (attendi 1–2 min e riprova; i chunk riusciti restano in cache)")
         if any(k in ("HTTP 504", "HTTP 504_timeout", "ReadTimeout", "timeout_remark") for k in counts):
-            hints.append("mirror lenti o query ancora pesante (se succede anche su 3 km conviene valutare bbox)")
+            hints.append("mirror lenti/appesi o query pesante (controlla nel CSV se un altro mirror risponde rapido prima di valutare bbox)")
         if any(k in ("HTTP 504_fast", "HTTP 502", "HTTP 503") for k in counts):
             hints.append("mirror saturi o temporaneamente non disponibili")
         if "HTTP 504_intermedio" in counts:
@@ -986,6 +989,8 @@ class RaceEngineerAnalyzer:
             hints.append("batch saltati per blocco globale cooldown")
         if "cooldown_attivo" in counts:
             hints.append("tutti i pool temporaneamente bloccati")
+        if "tutti_mirror_falliti" in counts:
+            hints.append("tutti i mirror tentati per il batch hanno fallito")
         if "saltato_strade_fallite" in counts:
             hints.append("fontanelle non interrogate (strade fallite 0/N)")
         hint_str = f" — probabile causa: {'; '.join(hints)}." if hints else "."
@@ -1053,8 +1058,11 @@ class RaceEngineerAnalyzer:
         all_urls = [(p, u, urls) for p, urls in OVERPASS_POOLS for u in urls]
         hard_cooldowns = {}      # per URL (intero pool solo su 429): 429, 502, 503, 504 (<12s), 4xx, rete
         timeout_cooldowns = {}   # per URL: 504 lungo (>=12s), ReadTimeout, timeout_remark (bypassabili su bisection)
+        fail_streak = {}         # per URL: errori consecutivi (escluso 429) per backoff 20s -> 40s -> 80s -> 90s
+        ok_count = {}            # per URL: HTTP 200 riusciti nella sessione
+        last_ok_url = {}         # per pool: ultimo URL riuscito (sticky intra-pool)
         last_pool_idx = {"i": 0}
-        pool_toggles = {}        # rotazione interna per pool multi-URL (es. main_de)
+        pool_toggles = {}        # rotazione interna di fallback (usata finché non c'è un URL riuscito)
         cooldown_wait_rem = {"v": OVERPASS_MAX_COOLDOWN_WAIT_S}
         errors = []
         water_errors = []
@@ -1082,7 +1090,40 @@ class RaceEngineerAnalyzer:
                     return t_h
                 return max(t_h, timeout_cooldowns.get(url, 0.0))
 
+            def _bump_cooldown(url, base_s=OVERPASS_COOLDOWN_BASE_S):
+                n = fail_streak.get(url, 0) + 1
+                fail_streak[url] = n
+                return min(OVERPASS_COOLDOWN_CAP_S, base_s * (2 ** min(n - 1, 3)))
+
+            def _should_wait_for(url, wait_s):
+                if (
+                    ok_count.get(url, 0) == 0
+                    and fail_streak.get(url, 0) >= 1
+                    and wait_s > OVERPASS_UNPROVEN_WAIT_CAP_S
+                ):
+                    return False
+                return True
+
+            def _is_effectively_blocked(url, now, eff_cap):
+                h_rem = hard_cooldowns.get(url, 0.0) - now
+                if h_rem > eff_cap:
+                    return True
+                if (
+                    ok_count.get(url, 0) == 0
+                    and fail_streak.get(url, 0) >= 1
+                    and h_rem > OVERPASS_UNPROVEN_WAIT_CAP_S
+                ):
+                    return True
+                return False
+
             def _pick_url_for_pool(pool, urls, tried_urls, now, ignore_timeout_cd):
+                pref = last_ok_url.get(pool)
+                if (
+                    pref in urls
+                    and pref not in tried_urls
+                    and _url_ready_at(pref, ignore_timeout_cd) <= now
+                ):
+                    return pref
                 n_u = len(urls)
                 start = pool_toggles.get(pool, 0) % n_u
                 for offset in range(n_u):
@@ -1096,7 +1137,6 @@ class RaceEngineerAnalyzer:
             def _query_once(query_builder, *, allow_empty, can_bisect, label, clauses, is_bisected=False):
                 tried_urls = set()
                 tried_pools = set()
-                n_pools = len(OVERPASS_POOLS)
                 local_errs = []
                 saw_size_or_timeout = False
                 n_clauses = len(clauses)
@@ -1131,7 +1171,7 @@ class RaceEngineerAnalyzer:
                                 chosen = (p, u, urls)
                                 break
 
-                    # 3) Nessun mirror pronto: attesa minima tra i mirror non ancora provati
+                    # 3) Nessun mirror pronto: attesa <= eff_cap, no attese lunghe su mirror mai riusciti
                     if chosen is None:
                         remaining = [
                             (p, u, urls, _url_ready_at(u, is_bisected))
@@ -1141,20 +1181,33 @@ class RaceEngineerAnalyzer:
                         ]
                         if not remaining:
                             break
-                        remaining.sort(key=lambda x: (x[3], 1 if x[0] in tried_pools else 0))
-                        p, u, urls, ready_at = remaining[0]
-                        wait_s = max(0.0, ready_at - now)
                         eff_cap = min(OVERPASS_MAX_COOLDOWN_WAIT_S, cooldown_wait_rem["v"])
-                        if wait_s > eff_cap:
-                            msg = f"{label}: tutti i mirror in cooldown (min {wait_s:.1f}s, attesa residua {eff_cap:.1f}s)"
+                        waitable = [
+                            item for item in remaining
+                            if max(0.0, item[3] - now) <= eff_cap
+                            and _should_wait_for(item[1], max(0.0, item[3] - now))
+                        ]
+                        if not waitable:
+                            all_blocked = all(_is_effectively_blocked(u2, now, eff_cap) for _, u2, _ in all_urls)
+                            if not all_blocked and saw_size_or_timeout and can_bisect:
+                                return None, "size_timeout", local_errs
+                            min_wait = min(max(0.0, x[3] - now) for x in remaining)
+                            msg = (
+                                f"{label}: nessun mirror disponibile entro il limite "
+                                f"(min {min_wait:.1f}s, attesa residua {eff_cap:.1f}s)"
+                            )
                             local_errs.append(msg)
                             _record_diag(label, "", "cooldown_attivo", "failed", 0.0, n_clauses, n_verts, 0, msg)
-                            if all(
-                                hard_cooldowns.get(u2, 0.0) - now > eff_cap
-                                for _, u2, _ in all_urls
-                            ):
+                            if all_blocked:
                                 stop_all_hard_cooldown["v"] = True
-                            break
+                            return None, "failed", local_errs
+                        waitable.sort(key=lambda x: (
+                            0 if ok_count.get(x[1], 0) > 0 else 1,
+                            x[3],
+                            1 if x[0] in tried_pools else 0,
+                        ))
+                        p, u, urls, ready_at = waitable[0]
+                        wait_s = max(0.0, ready_at - now)
                         if wait_s > 0:
                             if (deadline - time.monotonic() - wait_s) < OVERPASS_MIN_REMAINING_S:
                                 msg = f"{label}: budget esaurito durante attesa cooldown ({wait_s:.1f}s)"
@@ -1193,14 +1246,14 @@ class RaceEngineerAnalyzer:
                         elapsed = time.monotonic() - t0
                     except requests.exceptions.ReadTimeout:
                         elapsed = time.monotonic() - t0
-                        timeout_cooldowns[url] = time.monotonic() + 20.0
+                        timeout_cooldowns[url] = time.monotonic() + _bump_cooldown(url)
                         saw_size_or_timeout = True
                         local_errs.append(f"{self._short_host(url)} ({label}, read={read_t:.0f}s): ReadTimeout")
                         _record_diag(label, url, "ReadTimeout", "retry", elapsed, n_clauses, n_verts, q_bytes, f"read_t={read_t:.0f}s")
                         continue
                     except requests.RequestException as exc:
                         elapsed = time.monotonic() - t0
-                        hard_cooldowns[url] = time.monotonic() + 20.0
+                        hard_cooldowns[url] = time.monotonic() + _bump_cooldown(url)
                         ename = type(exc).__name__
                         local_errs.append(f"{self._short_host(url)} ({label}): {ename}: {exc}")
                         _record_diag(label, url, ename, "retry", elapsed, n_clauses, n_verts, q_bytes, str(exc))
@@ -1222,7 +1275,7 @@ class RaceEngineerAnalyzer:
 
                     if resp.status_code == 504:
                         if elapsed >= OVERPASS_504_TIMEOUT_S:
-                            timeout_cooldowns[url] = time.monotonic() + 20.0
+                            timeout_cooldowns[url] = time.monotonic() + _bump_cooldown(url)
                             saw_size_or_timeout = True
                             local_errs.append(
                                 f"{self._short_host(url)} ({label}, {elapsed:.1f}s): HTTP 504 (timeout query)"
@@ -1232,7 +1285,7 @@ class RaceEngineerAnalyzer:
                                 f"gateway timeout lungo (>={OVERPASS_504_TIMEOUT_S:.0f}s): candidato bisection"
                             )
                         elif elapsed < OVERPASS_504_FAST_S:
-                            hard_cooldowns[url] = time.monotonic() + 20.0
+                            hard_cooldowns[url] = time.monotonic() + _bump_cooldown(url)
                             local_errs.append(
                                 f"{self._short_host(url)} ({label}, {elapsed:.2f}s): HTTP 504 rapido (mirror saturo)"
                             )
@@ -1241,7 +1294,7 @@ class RaceEngineerAnalyzer:
                                 f"rifiuto gateway/saturo (<{OVERPASS_504_FAST_S:.0f}s): no bisection"
                             )
                         else:
-                            hard_cooldowns[url] = time.monotonic() + 20.0
+                            hard_cooldowns[url] = time.monotonic() + _bump_cooldown(url)
                             local_errs.append(
                                 f"{self._short_host(url)} ({label}, {elapsed:.1f}s): HTTP 504 intermedio (no bisection)"
                             )
@@ -1252,13 +1305,13 @@ class RaceEngineerAnalyzer:
                         continue
 
                     if resp.status_code in (502, 503):
-                        hard_cooldowns[url] = time.monotonic() + 20.0
+                        hard_cooldowns[url] = time.monotonic() + _bump_cooldown(url)
                         local_errs.append(f"{self._short_host(url)} ({label}): HTTP {resp.status_code}")
                         _record_diag(label, url, f"HTTP {resp.status_code}", "retry", elapsed, n_clauses, n_verts, q_bytes, "")
                         continue
 
                     if resp.status_code != 200:
-                        hard_cooldowns[url] = time.monotonic() + 15.0
+                        hard_cooldowns[url] = time.monotonic() + _bump_cooldown(url, base_s=15.0)
                         snippet = (resp.text or "")[:120].replace("\n", " ")
                         local_errs.append(f"{self._short_host(url)} ({label}): HTTP {resp.status_code} ({snippet})")
                         _record_diag(label, url, f"HTTP {resp.status_code}", "retry", elapsed, n_clauses, n_verts, q_bytes, snippet)
@@ -1286,13 +1339,13 @@ class RaceEngineerAnalyzer:
                             return None, "size_timeout", local_errs
                         continue
                     if "timed out" in remark_l or "timeout" in remark_l:
-                        timeout_cooldowns[url] = time.monotonic() + 20.0
+                        timeout_cooldowns[url] = time.monotonic() + _bump_cooldown(url)
                         saw_size_or_timeout = True
                         local_errs.append(f"{self._short_host(url)} ({label}): {remark}")
                         _record_diag(label, url, "timeout_remark", "retry", elapsed, n_clauses, n_verts, q_bytes, remark)
                         continue
                     if "error" in remark_l or "too busy" in remark_l:
-                        hard_cooldowns[url] = time.monotonic() + 15.0
+                        hard_cooldowns[url] = time.monotonic() + _bump_cooldown(url, base_s=15.0)
                         local_errs.append(f"{self._short_host(url)} ({label}): {remark}")
                         _record_diag(label, url, "overpass_error", "retry", elapsed, n_clauses, n_verts, q_bytes, remark)
                         continue
@@ -1307,11 +1360,14 @@ class RaceEngineerAnalyzer:
                         _record_diag(label, url, "vuoto", "retry", elapsed, n_clauses, n_verts, q_bytes, "0 elementi")
                         continue
 
+                    fail_streak.pop(url, None)
+                    ok_count[url] = ok_count.get(url, 0) + 1
                     hard_cooldowns.pop(url, None)
                     timeout_cooldowns.pop(url, None)
+                    last_ok_url[pool] = url
                     for idx, (p_name, _) in enumerate(OVERPASS_POOLS):
                         if p_name == pool:
-                            last_pool_idx["i"] = (idx + 1) % n_pools
+                            last_pool_idx["i"] = idx
                             break
 
                     _record_diag(label, url, "HTTP 200", "ok", elapsed, n_clauses, n_verts, q_bytes, f"{len(elements)} elem")
@@ -1319,8 +1375,20 @@ class RaceEngineerAnalyzer:
                         time.sleep(OVERPASS_INTER_BATCH_SLEEP_S)
                     return elements, "ok", []
 
-                if saw_size_or_timeout and can_bisect:
+                now_end = time.monotonic()
+                eff_cap_end = min(OVERPASS_MAX_COOLDOWN_WAIT_S, cooldown_wait_rem["v"])
+                all_blocked = all(
+                    _is_effectively_blocked(u2, now_end, eff_cap_end)
+                    for _, u2, _ in all_urls
+                )
+                if not all_blocked and saw_size_or_timeout and can_bisect:
                     return None, "size_timeout", local_errs
+                msg_fail = f"{label}: tutti i mirror tentati hanno fallito"
+                if all_blocked:
+                    msg_fail += " (stop globale attivato)"
+                    stop_all_hard_cooldown["v"] = True
+                local_errs.append(msg_fail)
+                _record_diag(label, "", "tutti_mirror_falliti", "failed", 0.0, n_clauses, n_verts, 0, msg_fail)
                 return None, "failed", local_errs
 
             def _fetch_batch_recursive(clauses, query_fn, *, kind, allow_empty, label, depth, max_depth, out_list, err_list):
