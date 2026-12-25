@@ -209,6 +209,11 @@ def _terrain_cache_signature(analyzer) -> str:
     return "|".join([
         str(bool(getattr(analyzer, "overpass_ok", False))),
         str(bool(getattr(analyzer, "overpass_partial", False))),
+        str(bool(getattr(analyzer, "water_error", None))),
+        str(bool(getattr(analyzer, "has_elevation", True))),
+        str(getattr(analyzer, "elevation_source", "gpx")),
+        str(len(getattr(analyzer, "smart_water_stops", None) or ())),
+        str(len(getattr(analyzer, "all_water_nodes", None) or ())),
         f"{stats.get('pct_gravel', 0.0):.1f}",
         f"{stats.get('elev_gain_m', 0)}",
     ])
