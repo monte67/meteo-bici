@@ -3694,47 +3694,68 @@ class WeatherVisualizerPro(WeatherCorePro):
         )
         m.get_root().html.add_child(folium.Element(toggle_html))
 
-        # JS puro (senza tag <script>): Folium lo appende dentro il proprio blocco <script>
-        # JS puro (senza tag <script>): Folium lo appende dentro il proprio blocco <script>
+        wind_ready_expr = (
+            f" && typeof {wind_var} !== 'undefined' && {wind_var}"
+            if wind_var
+            else ""
+        )
+
+        # JS puro (senza tag <script>): Folium lo appende dentro il proprio blocco <script>.
+        # Inizializzato su DOMContentLoaded + check per evitare che giri prima di `var map_...`.
         toggle_js = f"""
         (function() {{
-            var m = {map_var};
-            var weatherLayer = {weather_var};
-            var gravelLayer = {gravel_var};
-            var windLayer = {wind_js_ref};
-            var currentMode = "meteo";
-            var windVisibleInMeteo = windLayer ? m.hasLayer(windLayer) : false;
-
-            var btnMeteo = document.getElementById("{map_var}-btn-meteo");
-            var btnGravel = document.getElementById("{map_var}-btn-gravel");
-            var legMeteo = document.getElementById("{map_var}-legend-meteo");
-            var legGravel = document.getElementById("{map_var}-legend-gravel");
-            var legTitle = document.getElementById("{map_var}-legend-title");
-
-            function setMode(mode) {{
-                var showGravel = (mode === "gravel");
-                var targetMode = showGravel ? "gravel" : "meteo";
-                if (targetMode === currentMode) {{
+            var attempts = 0;
+            function initToggle() {{
+                var m = (typeof {map_var} !== "undefined") ? {map_var} : null;
+                var weatherLayer = (typeof {weather_var} !== "undefined") ? {weather_var} : null;
+                var gravelLayer = (typeof {gravel_var} !== "undefined") ? {gravel_var} : null;
+                var ready = Boolean(m && weatherLayer && gravelLayer{wind_ready_expr});
+                if (!ready) {{
+                    if (++attempts < 40) {{
+                        setTimeout(initToggle, 50);
+                    }}
                     return;
                 }}
 
-                if (showGravel) {{
-                    if (windLayer) {{
-                        windVisibleInMeteo = m.hasLayer(windLayer);
-                        if (m.hasLayer(windLayer)) m.removeLayer(windLayer);
+                var btnMeteo = document.getElementById("{map_var}-btn-meteo");
+                var btnGravel = document.getElementById("{map_var}-btn-gravel");
+                var legMeteo = document.getElementById("{map_var}-legend-meteo");
+                var legGravel = document.getElementById("{map_var}-legend-gravel");
+                var legTitle = document.getElementById("{map_var}-legend-title");
+                if (!btnMeteo || !btnGravel) {{
+                    if (++attempts < 40) {{
+                        setTimeout(initToggle, 50);
                     }}
-                    if (m.hasLayer(weatherLayer)) m.removeLayer(weatherLayer);
-                    if (!m.hasLayer(gravelLayer)) m.addLayer(gravelLayer);
-                }} else {{
-                    if (m.hasLayer(gravelLayer)) m.removeLayer(gravelLayer);
-                    if (!m.hasLayer(weatherLayer)) m.addLayer(weatherLayer);
-                    if (windLayer && windVisibleInMeteo && !m.hasLayer(windLayer)) {{
-                        m.addLayer(windLayer);
-                    }}
+                    return;
                 }}
-                currentMode = targetMode;
 
-                if (btnMeteo && btnGravel) {{
+                var windLayer = {wind_js_ref};
+                var currentMode = "meteo";
+                var windVisibleInMeteo = windLayer ? m.hasLayer(windLayer) : false;
+
+                function setMode(mode) {{
+                    var showGravel = (mode === "gravel");
+                    var targetMode = showGravel ? "gravel" : "meteo";
+                    if (targetMode === currentMode) {{
+                        return;
+                    }}
+
+                    if (showGravel) {{
+                        if (windLayer) {{
+                            windVisibleInMeteo = m.hasLayer(windLayer);
+                            if (windVisibleInMeteo) m.removeLayer(windLayer);
+                        }}
+                        if (m.hasLayer(weatherLayer)) m.removeLayer(weatherLayer);
+                        if (!m.hasLayer(gravelLayer)) m.addLayer(gravelLayer);
+                    }} else {{
+                        if (m.hasLayer(gravelLayer)) m.removeLayer(gravelLayer);
+                        if (!m.hasLayer(weatherLayer)) m.addLayer(weatherLayer);
+                        if (windLayer && windVisibleInMeteo && !m.hasLayer(windLayer)) {{
+                            m.addLayer(windLayer);
+                        }}
+                    }}
+                    currentMode = targetMode;
+
                     btnMeteo.setAttribute("aria-pressed", showGravel ? "false" : "true");
                     btnGravel.setAttribute("aria-pressed", showGravel ? "true" : "false");
                     btnMeteo.style.background = showGravel ? "transparent" : "#1f2937";
@@ -3745,18 +3766,22 @@ class WeatherVisualizerPro(WeatherCorePro):
                         btnGravel.style.color = showGravel ? "#ffffff" : "#374151";
                         btnGravel.style.fontWeight = showGravel ? "700" : "500";
                     }}
+
+                    if (legMeteo) legMeteo.style.display = showGravel ? "none" : "block";
+                    if (legGravel) legGravel.style.display = showGravel ? "block" : "none";
+                    if (legTitle) legTitle.textContent = showGravel ? "Categorie fondo" : "Legenda tracciato";
                 }}
 
-                if (legMeteo) legMeteo.style.display = showGravel ? "none" : "block";
-                if (legGravel) legGravel.style.display = showGravel ? "block" : "none";
-                if (legTitle) legTitle.textContent = showGravel ? "Categorie fondo" : "Legenda tracciato";
+                btnMeteo.addEventListener("click", function() {{ setMode("meteo"); }});
+                if (!btnGravel.disabled) {{
+                    btnGravel.addEventListener("click", function() {{ setMode("gravel"); }});
+                }}
             }}
 
-            if (btnMeteo) {{
-                btnMeteo.addEventListener("click", function() {{ setMode("meteo"); }});
-            }}
-            if (btnGravel && !btnGravel.disabled) {{
-                btnGravel.addEventListener("click", function() {{ setMode("gravel"); }});
+            if (document.readyState === "loading") {{
+                document.addEventListener("DOMContentLoaded", initToggle);
+            }} else {{
+                initToggle();
             }}
         }})();
         """
