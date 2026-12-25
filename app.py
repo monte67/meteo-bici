@@ -689,7 +689,7 @@ if st.session_state.get("ready"):
     if not osm_ok:
         wait_s, _ = _overpass_cooldown_info()
         retry_hint = (
-            f" Nuovo tentativo automatico possibile tra circa **{int(round(wait_s))} s**."
+            f" Potrai riprovare premendo **🚀 Analizza Percorso** tra circa {int(round(wait_s))} s**."
             if wait_s > 0
             else " Premi **🚀 Analizza Percorso** nella barra laterale per riprovare."
         )
