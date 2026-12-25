@@ -831,7 +831,7 @@ if st.session_state.get("ready"):
     st.subheader("🗺️ Mappa Interattiva Fondo & Vento")
     st.caption(
         "Clicca su un tratto del percorso per leggere temperatura del suolo, punto di brina/rugiada e bagnato stradale. "
-        "Fai zoom per esplodere i vettori vento."
+        "Fai zoom per esplodere i vettori vento. In alto a destra puoi cambiare tipo di mappa"
     )
     mappa = plugin.generate_combined_map(
         exposure_level=soglia_vento,
