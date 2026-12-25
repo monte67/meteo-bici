@@ -449,14 +449,6 @@ with st.sidebar:
     )
     st.caption(f"Attuale: **{soglia_labels[soglia_vento]}**")
 
-    st.divider()
-
-    modalita_mobile = st.toggle(
-        "Modalità mobile (mappa leggera)",
-        value=_is_mobile_client(),
-        help="Riduce i vertici della traccia (~18 m), dirada le frecce vento (~550 m) e chiude la legenda.",
-    )
-
     analizza_btn = st.button(
         "🚀 Analizza Percorso",
         type="primary",
@@ -464,6 +456,13 @@ with st.sidebar:
         disabled=not date_time_ok,
         help="Avvia l'analisi del percorso. I risultati restano in cache; se OpenStreetMap era offline, riprova automaticamente.",
     )
+    
+    modalita_mobile = st.toggle(
+        "Modalità mobile (mappa leggera)",
+        value=_is_mobile_client(),
+        help="Riduce i vertici della traccia (~18 m), dirada le frecce vento (~550 m) e chiude la legenda.",
+    )
+    
     st.caption(f"Build cache: `{CACHE_VERSION}`")
 
 MAX_GPX_BYTES = 10 * 1024 * 1024  # 10 MB
