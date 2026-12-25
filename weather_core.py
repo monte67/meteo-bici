@@ -3253,7 +3253,7 @@ class WeatherVisualizerPro(WeatherCorePro):
             name="🛰️ Satellite (Esri)",
             overlay=False,
             control=True,
-            show=False,
+            show=True,
             max_zoom=18,
         ).add_to(m)
 
@@ -3278,7 +3278,7 @@ class WeatherVisualizerPro(WeatherCorePro):
             name="🗺️ Topo (OpenTopoMap)",
             overlay=False,
             control=True,
-            show=True,
+            show=False,
             subdomains="abc",
             max_native_zoom=17,
             max_zoom=18,
